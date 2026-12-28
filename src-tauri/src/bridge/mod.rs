@@ -207,7 +207,7 @@ pub fn spawn_bridge_server(app: AppHandle) {
         Err(_) => return,
     };
 
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         let listener = match TcpListener::bind(BRIDGE_ADDR).await {
             Ok(l) => l,
             Err(_) => return,
@@ -220,7 +220,7 @@ pub fn spawn_bridge_server(app: AppHandle) {
             };
             let app_clone = app.clone();
             let expected_token = token.clone();
-            tokio::spawn(async move {
+            tauri::async_runtime::spawn(async move {
                 let _ = handle_client(app_clone, expected_token, stream).await;
             });
         }

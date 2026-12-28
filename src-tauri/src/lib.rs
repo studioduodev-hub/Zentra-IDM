@@ -485,7 +485,7 @@ async fn start_media_download(
     let rec_clone = record.clone();
     let format_id = request.format_id.clone();
 
-    tokio::spawn(async move {
+    tauri::async_runtime::spawn(async move {
         if let Err((code, msg)) =
             media::run_ytdlp_download(&app_clone, &db, &rec_clone, format_id.as_deref()).await
         {
