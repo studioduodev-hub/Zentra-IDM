@@ -5,10 +5,7 @@ const MCP_CONFIG_JSON = `{
   "mcpServers": {
     "zentra": {
       "command": "node",
-      "args": ["D:\\\\Zentra IDM\\\\server\\\\zentra-mcp.mjs"],
-      "env": {
-        "ZENTRA_ENGINE_URL": "http://127.0.0.1:49322"
-      }
+      "args": ["<path-to-zentra>/server/zentra-mcp.mjs"]
     }
   }
 }`;
@@ -50,13 +47,16 @@ export const McpCliPanel: React.FC = () => {
       {/* Live local endpoints */}
       <div className="divide-y divide-line rounded-xl border border-line bg-card text-[13px]">
         <div className="flex items-center justify-between gap-4 px-4 py-3">
-          <span className="text-ink-2">Local engine API</span>
-          <span className="font-mono text-xs text-accent-ink">http://127.0.0.1:49322</span>
+          <div>
+            <div className="text-ink-2">Local engine API</div>
+            <div className="text-[11px] text-ink-3">Private loopback on your PC only</div>
+          </div>
+          <span className="font-mono text-xs text-accent-ink">Port 49322</span>
         </div>
         <div className="flex items-center justify-between gap-4 px-4 py-3">
           <span className="text-ink-2">MCP server script</span>
           <span className="break-all text-right font-mono text-xs text-ink">
-            D:\Zentra IDM\server\zentra-mcp.mjs
+            server/zentra-mcp.mjs
           </span>
         </div>
         <div className="flex items-center justify-between gap-4 px-4 py-3">

@@ -7,7 +7,9 @@ use engine::media::{self, MediaInfoResult, MediaToolsStatus};
 use engine::{ControlSignal, DownloadEngine, EngineConfig, ProbeResult};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use storage::{Database, DownloadRecord};
 use sysinfo::{Disks, System};
 use tauri::{
@@ -17,10 +19,61 @@ use tauri::{
 };
 use uuid::Uuid;
 
+pub const TRAY_ID: &str = "main-tray";
+const TRAY_IDLE_PNG: &[u8] = include_bytes!("../icons/tray-idle.png");
+const TRAY_DL_1_PNG: &[u8] = include_bytes!("../icons/tray-downloading.png");
+const TRAY_DL_2_PNG: &[u8] = include_bytes!("../icons/tray-downloading-2.png");
+const TRAY_PAUSED_PNG: &[u8] = include_bytes!("../icons/tray-paused.png");
+const TRAY_ERROR_PNG: &[u8] = include_bytes!("../icons/tray-error.png");
+
 pub struct AppState {
     pub db: Arc<Database>,
     pub engine: Arc<DownloadEngine>,
     pub sys: Mutex<System>,
+    pub tray_status: Arc<AtomicU8>,
+}
+
+fn tray_bytes_for(status: u8, frame: u8) -> &'static [u8] {
+    match status {
+        1 => {
+            if frame % 2 == 0 {
+                TRAY_DL_1_PNG
+            } else {
+                TRAY_DL_2_PNG
+            }
+        }
+        2 => TRAY_PAUSED_PNG,
+        3 => TRAY_ERROR_PNG,
+        _ => TRAY_IDLE_PNG,
+    }
+}
+
+fn apply_tray_icon(app: &AppHandle, bytes: &'static [u8]) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        if let Ok(img) = tauri::image::Image::from_bytes(bytes) {
+            let _ = tray.set_icon(Some(img));
+        }
+    }
+}
+
+#[tauri::command]
+fn set_tray_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    status: String,
+    tooltip: Option<String>,
+) {
+    let code: u8 = match status.as_str() {
+        "downloading" => 1,
+        "paused" => 2,
+        "error" => 3,
+        _ => 0,
+    };
+    state.tray_status.store(code, Ordering::Relaxed);
+    apply_tray_icon(&app, tray_bytes_for(code, 0));
+    if let (Some(tray), Some(text)) = (app.tray_by_id(TRAY_ID), tooltip) {
+        let _ = tray.set_tooltip(Some(text));
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -577,10 +630,12 @@ pub fn run() {
             let mut sys = System::new();
             sys.refresh_cpu_usage();
 
+            let tray_status = Arc::new(AtomicU8::new(0));
             app.manage(AppState {
                 db,
                 engine,
                 sys: Mutex::new(sys),
+                tray_status: tray_status.clone(),
             });
             bridge::spawn_bridge_server(app.handle().clone());
 
@@ -589,8 +644,9 @@ pub fn run() {
             let quit_item = MenuItem::with_id(app, "quit", "Quit Zentra", true, None::<&str>)?;
             let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
 
-            let mut tray_builder = TrayIconBuilder::new()
+            let mut tray_builder = TrayIconBuilder::with_id(TRAY_ID)
                 .menu(&tray_menu)
+                .tooltip("Zentra — Download Manager")
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "quit" => app.exit(0),
@@ -615,10 +671,25 @@ pub fn run() {
                         }
                     }
                 });
-            if let Some(icon) = app.default_window_icon() {
+            if let Ok(idle_img) = tauri::image::Image::from_bytes(TRAY_IDLE_PNG) {
+                tray_builder = tray_builder.icon(idle_img);
+            } else if let Some(icon) = app.default_window_icon() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
             let _tray = tray_builder.build(app)?;
+
+            // Gentle 2-frame bounce animation for D4 only while downloading
+            let anim_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut frame: u8 = 0;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(700)).await;
+                    if tray_status.load(Ordering::Relaxed) == 1 {
+                        frame = frame.wrapping_add(1);
+                        apply_tray_icon(&anim_handle, tray_bytes_for(1, frame));
+                    }
+                }
+            });
 
             Ok(())
         })
@@ -653,6 +724,7 @@ pub fn run() {
             fetch_media_formats,
             start_media_download,
             open_download_folder,
+            set_tray_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Zentra");

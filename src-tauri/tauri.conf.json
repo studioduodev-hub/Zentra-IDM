@@ -12,18 +12,19 @@
   "app": {
     "windows": [
       {
-        "title": "Zentra — Download Manager",
+        "title": "Zentra",
         "width": 1280,
         "height": 780,
         "minWidth": 960,
         "minHeight": 620,
         "resizable": true,
         "fullscreen": false,
+        "decorations": false,
         "backgroundColor": "#DFE4E7"
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; img-src 'self' data: https:; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost"
     }
   },
   "bundle": {
@@ -36,6 +37,12 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "windows": {
+      "wix": {
+        "bannerPath": "icons/wix-banner.bmp",
+        "dialogImagePath": "icons/wix-dialog.bmp"
+      }
+    },
     "category": "Utility",
     "shortDescription": "Fast, safe, cross-platform download manager",
     "longDescription": "Zentra is an original cross-platform download manager built with Tauri 2, React, TypeScript, and Rust."

@@ -111,6 +111,19 @@ export async function apiGetCpuUsage(mode: BackendMode): Promise<CpuUsageInfo | 
   return null;
 }
 
+export async function apiSetTrayStatus(
+  mode: BackendMode,
+  status: "idle" | "downloading" | "paused" | "error",
+  tooltip?: string
+): Promise<void> {
+  if (mode !== "tauri") return;
+  try {
+    await invoke("set_tray_status", { status, tooltip: tooltip ?? null });
+  } catch {
+    // ignore tray update errors on unsupported platforms
+  }
+}
+
 export async function apiListDownloads(mode: BackendMode): Promise<DownloadItem[]> {
   if (mode === "tauri") {
     return invoke<DownloadItem[]>("list_downloads");

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   apiClearStats,
   apiGetCpuUsage,
@@ -15,6 +16,7 @@ import {
   apiRemoveDownload,
   apiResumeDownload,
   apiSaveSettings,
+  apiSetTrayStatus,
   apiStartDownload,
   apiStartMediaDownload,
   apiUpdateQueueOrder,
@@ -42,6 +44,7 @@ import {
   Layers,
   ListStart,
   Lock,
+  Minus,
   Music,
   Package,
   PanelLeftClose,
@@ -504,6 +507,25 @@ export default function App() {
     latestSpeedRef.current = counts.aggregateSpeed / 1024;
     activeCountRef.current = counts.active;
   }, [counts.aggregateSpeed, counts.active]);
+
+  // Keep Windows 11 System Tray icon & tooltip synced with live status (D4 / P5 / E5)
+  useEffect(() => {
+    if (backendMode !== "tauri") return;
+    const pausedCount = downloads.filter((d) => d.status === "paused").length;
+    if (counts.active > 0) {
+      void apiSetTrayStatus(
+        backendMode,
+        "downloading",
+        `Zentra — Downloading (${counts.active} active · ${formatSpeed(counts.aggregateSpeed)})`
+      );
+    } else if (counts.failed > 0) {
+      void apiSetTrayStatus(backendMode, "error", `Zentra — ${counts.failed} download(s) need attention`);
+    } else if (pausedCount > 0) {
+      void apiSetTrayStatus(backendMode, "paused", `Zentra — ${pausedCount} download(s) paused`);
+    } else {
+      void apiSetTrayStatus(backendMode, "idle", "Zentra — Download Manager");
+    }
+  }, [backendMode, counts.active, counts.failed, counts.aggregateSpeed, downloads]);
 
   // Live 1s monitor sampling: real backend stats when connected, honest 0 when offline.
   useEffect(() => {
@@ -1172,8 +1194,9 @@ export default function App() {
           expanded ? "w-[238px]" : "w-[64px]"
         }`}
       >
-        {/* Top brand + toggle */}
+        {/* Top brand + toggle (draggable window area in desktop app) */}
         <div
+          data-tauri-drag-region
           className={`flex h-14 shrink-0 items-center border-b border-line ${
             expanded ? "justify-between px-3.5" : "justify-center px-2"
           }`}
@@ -1329,8 +1352,11 @@ export default function App() {
 
       {/* 2. CENTER COLUMN — Independent Top Bar card + Independent Main Content card */}
       <div className="flex min-w-0 flex-1 flex-col gap-2.5 overflow-hidden">
-        {/* Unified top action bar card (IDM-style single row) */}
-        <header className="anim-shell flex h-14 shrink-0 items-center justify-between gap-2 overflow-x-auto rounded-2xl border border-line bg-sidebar px-3 shadow-bar transition-colors duration-200">
+        {/* Unified top action bar card (IDM-style single row + draggable desktop title bar) */}
+        <header
+          data-tauri-drag-region
+          className="anim-shell flex h-14 shrink-0 items-center justify-between gap-2 overflow-x-auto rounded-2xl border border-line bg-sidebar px-3 shadow-bar transition-colors duration-200"
+        >
           <div className="flex shrink-0 items-center gap-1">
             {/* Primary + Add URL button */}
             <button
@@ -1540,6 +1566,38 @@ export default function App() {
                 <PanelRightOpen className="h-4 w-4" strokeWidth={1.5} />
               )}
             </button>
+
+            {backendMode === "tauri" && (
+              <div className="ml-1 flex shrink-0 items-center gap-0.5 border-l border-line pl-2">
+                <button
+                  type="button"
+                  onClick={() => void getCurrentWindow().minimize()}
+                  title="Minimize"
+                  aria-label="Minimize window"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg text-ink-3 transition-colors hover:bg-raised hover:text-ink"
+                >
+                  <Minus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void getCurrentWindow().toggleMaximize()}
+                  title="Maximize"
+                  aria-label="Maximize or restore window"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg text-ink-3 transition-colors hover:bg-raised hover:text-ink"
+                >
+                  <Square className="h-3 w-3" strokeWidth={1.75} />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void getCurrentWindow().close()}
+                  title="Hide to tray"
+                  aria-label="Close window to system tray"
+                  className="flex h-8 w-8 items-center justify-center rounded-lg text-ink-3 transition-colors hover:bg-semantic-danger-muted hover:text-semantic-danger"
+                >
+                  <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+                </button>
+              </div>
+            )}
           </div>
         </header>
 
