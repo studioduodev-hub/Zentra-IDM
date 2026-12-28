@@ -343,7 +343,7 @@ impl DownloadEngine {
 
                 match res {
                     Ok(()) => break Ok(()),
-                    Err((code, msg, retryable)) if retryable && attempt < cfg.max_retries => {
+                    Err((code, _msg, retryable)) if retryable && attempt < cfg.max_retries => {
                         attempt += 1;
                         let backoff_secs = (1u64 << attempt.min(4)).min(16);
                         db.log_event(
@@ -577,7 +577,8 @@ async fn run_segmented_download(
                     changed = rx_c.changed() => {
                         match changed {
                             Ok(()) => {
-                                match *rx_c.borrow() {
+                                let sig = *rx_c.borrow();
+                                match sig {
                                     ControlSignal::Pause => {
                                         let _ = file.flush().await;
                                         let _ = db_c.update_segment_progress(seg.id, local_dl, "paused");
@@ -924,22 +925,25 @@ async fn run_single_stream(
         tokio::select! {
             changed = control_rx.changed() => {
                 match changed {
-                    Ok(()) => match *control_rx.borrow() {
-                        ControlSignal::Pause => {
-                            let _ = file.flush().await;
-                            let _ = db.update_progress(&record.id, downloaded, total_bytes, "paused");
-                            db.log_event(Some(&record.id), "paused", "Paused by user.");
-                            emit_updated(app, db, &record.id);
-                            return Ok(());
+                    Ok(()) => {
+                        let sig = *control_rx.borrow();
+                        match sig {
+                            ControlSignal::Pause => {
+                                let _ = file.flush().await;
+                                let _ = db.update_progress(&record.id, downloaded, total_bytes, "paused");
+                                db.log_event(Some(&record.id), "paused", "Paused by user.");
+                                emit_updated(app, db, &record.id);
+                                return Ok(());
+                            }
+                            ControlSignal::Cancel => {
+                                let _ = file.flush().await;
+                                let _ = db.update_progress(&record.id, downloaded, total_bytes, "cancelled");
+                                db.log_event(Some(&record.id), "cancelled", "Cancelled by user.");
+                                emit_updated(app, db, &record.id);
+                                return Ok(());
+                            }
+                            ControlSignal::Run => {}
                         }
-                        ControlSignal::Cancel => {
-                            let _ = file.flush().await;
-                            let _ = db.update_progress(&record.id, downloaded, total_bytes, "cancelled");
-                            db.log_event(Some(&record.id), "cancelled", "Cancelled by user.");
-                            emit_updated(app, db, &record.id);
-                            return Ok(());
-                        }
-                        ControlSignal::Run => {}
                     },
                     Err(_) => {
                         let _ = file.flush().await;
