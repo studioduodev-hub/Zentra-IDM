@@ -86,8 +86,8 @@ export const CpuMonitorWidget: React.FC<CpuMonitorWidgetProps> = ({
         : "text-accent-ink";
 
   return (
-    <div className="rounded-xl border border-line bg-card p-3.5 transition-colors duration-200">
-      <div className="mb-2 flex items-center justify-between">
+    <div className="rounded-xl border border-line bg-card p-2.5 transition-colors duration-200">
+      <div className="mb-1 flex items-center justify-between">
         <div className="flex items-center gap-2 text-xs font-medium text-ink">
           <Cpu className="h-3.5 w-3.5 text-ink-3" strokeWidth={1.6} />
           <span>CPU usage</span>
@@ -97,7 +97,7 @@ export const CpuMonitorWidget: React.FC<CpuMonitorWidgetProps> = ({
         </span>
       </div>
 
-      <div className="mb-2 flex items-baseline justify-between gap-2">
+      <div className="mb-1.5 flex items-baseline justify-between gap-2">
         <div className="flex items-baseline gap-0.5 font-mono tabular-nums">
           <span className="text-lg font-medium leading-none text-ink">
             {Math.round(clamped)}
@@ -120,7 +120,7 @@ export const CpuMonitorWidget: React.FC<CpuMonitorWidgetProps> = ({
           <svg
             viewBox={`0 0 ${width} ${height}`}
             preserveAspectRatio="none"
-            className="block h-[62px] w-full"
+            className="block h-[42px] w-full"
             aria-label={`CPU usage graph at ${Math.round(clamped)} percent`}
           >
             <line
@@ -163,7 +163,7 @@ export const CpuMonitorWidget: React.FC<CpuMonitorWidgetProps> = ({
       </div>
 
       {/* Smooth rising/falling 0–100 level bar */}
-      <div className="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-raised">
+      <div className="mt-1.5 h-1 w-full overflow-hidden rounded-full bg-raised">
         <div
           className={`h-full rounded-full transition-[width,background-color] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] ${
             clamped >= 85

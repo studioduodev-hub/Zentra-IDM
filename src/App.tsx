@@ -27,6 +27,7 @@ import {
 import {
   AlarmClock,
   AlertTriangle,
+  ArrowDown,
   ArrowDownCircle,
   BarChart3,
   CalendarClock,
@@ -65,6 +66,7 @@ import {
 import { AddDownloadModal } from "./components/AddDownloadModal";
 import { BrandLogo } from "./components/BrandLogo";
 import { Checkbox } from "./components/Checkbox";
+import { CpuArcWidget } from "./components/CpuArcWidget";
 import {
   ConfirmActionModal,
   type ConfirmActionState,
@@ -172,6 +174,7 @@ export default function App() {
   const [activeView, setActiveView] = useState<ActiveView>("downloads");
   const [sidebarFilter, setSidebarFilter] = useState<SidebarFilter>("all");
   const [categoriesOpen, setCategoriesOpen] = useState(true);
+  const [unfinishedOpen, setUnfinishedOpen] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [detailId, setDetailId] = useState<string | null>(null);
@@ -557,6 +560,7 @@ export default function App() {
   const filteredDownloads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = downloads.filter((d) => {
+      if (sidebarFilter === "unfinished" && d.status === "completed") return false;
       if (sidebarFilter === "active" && d.status !== "downloading") return false;
       if (sidebarFilter === "queue" && d.status !== "queued") return false;
       if (sidebarFilter === "completed" && d.status !== "completed") return false;
@@ -1194,21 +1198,21 @@ export default function App() {
           expanded ? "w-[238px]" : "w-[64px]"
         }`}
       >
-        {/* Top brand + toggle (draggable window area in desktop app) */}
+        {/* Top brand + toggle (draggable window area aligned on 44px line) */}
         <div
           data-tauri-drag-region
-          className={`flex h-14 shrink-0 items-center border-b border-line ${
-            expanded ? "justify-between px-3.5" : "justify-center px-2"
+          className={`flex h-11 shrink-0 items-center border-b border-line ${
+            expanded ? "justify-between px-3" : "justify-center px-2"
           }`}
         >
-          <div className="flex items-center gap-2.5 overflow-hidden">
-            <BrandLogo size={28} />
+          <div className="flex items-center gap-2 overflow-hidden">
+            <BrandLogo size={24} />
             {expanded && (
               <div className="min-w-0 leading-tight">
-                <div className="truncate text-[15px] font-medium tracking-[-0.01em] text-ink">
+                <div className="truncate text-[14px] font-medium tracking-[-0.01em] text-ink">
                   Zentra
                 </div>
-                <div className="truncate font-mono text-[10px] text-ink-3">
+                <div className="truncate font-mono text-[9.5px] text-ink-3">
                   {isDesktop
                     ? backendMode === "tauri"
                       ? "Desktop live"
@@ -1232,105 +1236,243 @@ export default function App() {
           )}
         </div>
 
-        {/* Navigation links (always visible icons!) */}
-        <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-3">
-          {!expanded && (
-            <button
-              type="button"
-              onClick={() => handleUpdateSettings({ sidebarOpen: true })}
-              title="Expand sidebar (Ctrl+B)"
-              aria-label="Expand sidebar"
-              className="mx-auto mb-2.5 flex h-9 w-10 items-center justify-center rounded-xl text-accent-ink transition-colors hover:bg-raised"
-            >
-              <PanelLeftOpen className="h-4 w-4" strokeWidth={1.5} />
-            </button>
-          )}
-
-          <div className="space-y-1">
-            {PRIMARY_NAV.map(({ filter, label, icon: Icon, count, countTone }) => {
-              const isActive = activeView === "downloads" && sidebarFilter === filter;
-              return (
-                <button
-                  key={filter}
-                  type="button"
-                  title={label}
-                  onClick={() => selectSidebarFilter(filter)}
-                  className={navBtnClass(isActive)}
+        {/* Navigation tree (All Downloads / Unfinished / Finished) */}
+        <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-2.5">
+          {!expanded ? (
+            <>
+              <button
+                type="button"
+                onClick={() => handleUpdateSettings({ sidebarOpen: true })}
+                title="Expand sidebar (Ctrl+B)"
+                aria-label="Expand sidebar"
+                className="mx-auto mb-2 flex h-9 w-10 items-center justify-center rounded-xl text-accent-ink transition-colors hover:bg-raised"
+              >
+                <PanelLeftOpen className="h-4 w-4" strokeWidth={1.5} />
+              </button>
+              <div className="space-y-1">
+                {PRIMARY_NAV.map(({ filter, label, icon: Icon }) => {
+                  const isActive = activeView === "downloads" && sidebarFilter === filter;
+                  return (
+                    <button
+                      key={filter}
+                      type="button"
+                      title={label}
+                      onClick={() => selectSidebarFilter(filter)}
+                      className={navBtnClass(isActive)}
+                    >
+                      <Icon
+                        className={`h-[17px] w-[17px] shrink-0 ${
+                          isActive ? "text-accent" : "text-ink-3"
+                        }`}
+                        strokeWidth={1.6}
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+            </>
+          ) : (
+            <div className="space-y-1">
+              {/* All Downloads + nested categories */}
+              <div>
+                <div
+                  className={`flex h-9 w-full items-center justify-between rounded-xl px-2.5 text-[13px] transition-colors ${
+                    activeView === "downloads" && sidebarFilter === "all"
+                      ? "bg-raised text-ink shadow-active"
+                      : "text-ink-2 hover:bg-raised/60 hover:text-ink"
+                  }`}
                 >
-                  <span className="flex items-center gap-2.5">
-                    <Icon
-                      className={`h-[17px] w-[17px] shrink-0 ${
-                        isActive ? "text-accent" : "text-ink-3"
+                  <button
+                    type="button"
+                    onClick={() => selectSidebarFilter("all")}
+                    className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                  >
+                    <ArrowDownCircle
+                      className={`h-[16px] w-[16px] shrink-0 ${
+                        activeView === "downloads" && sidebarFilter === "all"
+                          ? "text-accent"
+                          : "text-ink-3"
                       }`}
                       strokeWidth={1.6}
                     />
-                    {expanded && <span className="truncate">{label}</span>}
-                  </span>
-                  {expanded && (
-                    <span
-                      className={`font-mono text-xs tabular-nums ${countTone ?? "text-ink-3"}`}
-                    >
-                      {count}
+                    <span className="truncate font-medium">All Downloads</span>
+                  </button>
+                  <div className="flex items-center gap-1">
+                    <span className="font-mono text-[11px] tabular-nums text-ink-3">
+                      {counts.all}
                     </span>
-                  )}
-                </button>
-              );
-            })}
-          </div>
+                    <button
+                      type="button"
+                      onClick={() => setCategoriesOpen((o) => !o)}
+                      aria-label="Toggle categories"
+                      className="rounded p-0.5 text-ink-3 hover:text-ink"
+                    >
+                      <ChevronDown
+                        className={`h-3.5 w-3.5 transition-transform duration-200 ${
+                          categoriesOpen ? "rotate-0" : "-rotate-90"
+                        }`}
+                        strokeWidth={1.6}
+                      />
+                    </button>
+                  </div>
+                </div>
 
-          {/* Categories section (shown cleanly in expanded mode) */}
-          {expanded && (
-            <div className="mt-5">
-              <button
-                type="button"
-                onClick={() => setCategoriesOpen((o) => !o)}
-                className="mb-1 flex w-full items-center justify-between px-2.5 py-1 text-xs text-ink-3 transition-colors hover:text-ink-2"
-              >
-                <span>Categories</span>
-                <ChevronDown
-                  className={`h-3.5 w-3.5 transition-transform duration-200 ${
-                    categoriesOpen ? "rotate-0" : "-rotate-90"
-                  }`}
-                  strokeWidth={1.5}
-                />
-              </button>
-
-              <div className="accordion-content" data-open={categoriesOpen}>
-                <div className="accordion-inner">
-                  <div className="space-y-0.5">
-                    {CATEGORY_META.map(({ key, label, icon: Icon }) => {
-                      const isActive =
-                        activeView === "downloads" && sidebarFilter === `cat:${key}`;
-                      return (
-                        <button
-                          key={key}
-                          type="button"
-                          onClick={() => selectSidebarFilter(`cat:${key}`)}
-                          className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-left text-[12.5px] transition-colors ${
-                            isActive
-                              ? "bg-raised text-ink"
-                              : "text-ink-2 hover:bg-raised/50 hover:text-ink"
-                          }`}
-                        >
-                          <span className="flex items-center gap-2.5">
-                            <Icon className="h-3.5 w-3.5 shrink-0 text-ink-3" strokeWidth={1.5} />
-                            <span>{label}</span>
-                          </span>
-                          <span className="font-mono text-[11px] tabular-nums text-ink-3">
-                            {counts.byCat[key] ?? 0}
-                          </span>
-                        </button>
-                      );
-                    })}
+                <div className="accordion-content" data-open={categoriesOpen}>
+                  <div className="accordion-inner">
+                    <div className="mt-0.5 space-y-0.5 pl-4">
+                      {CATEGORY_META.map(({ key, label, icon: Icon }) => {
+                        const isActive =
+                          activeView === "downloads" && sidebarFilter === `cat:${key}`;
+                        return (
+                          <button
+                            key={key}
+                            type="button"
+                            onClick={() => selectSidebarFilter(`cat:${key}`)}
+                            className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-left text-[12.5px] transition-colors ${
+                              isActive
+                                ? "bg-raised text-ink"
+                                : "text-ink-2 hover:bg-raised/50 hover:text-ink"
+                            }`}
+                          >
+                            <span className="flex items-center gap-2">
+                              <Icon className="h-3.5 w-3.5 shrink-0 text-ink-3" strokeWidth={1.5} />
+                              <span>{label}</span>
+                            </span>
+                            <span className="font-mono text-[11px] tabular-nums text-ink-3">
+                              {counts.byCat[key] ?? 0}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
                 </div>
               </div>
+
+              {/* Unfinished + nested Active / Queue / Schedules / Failed */}
+              <div className="pt-1">
+                <div
+                  className={`flex h-9 w-full items-center justify-between rounded-xl px-2.5 text-[13px] transition-colors ${
+                    activeView === "downloads" && sidebarFilter === "unfinished"
+                      ? "bg-raised text-ink shadow-active"
+                      : "text-ink-2 hover:bg-raised/60 hover:text-ink"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => selectSidebarFilter("unfinished")}
+                    className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                  >
+                    <Clock
+                      className={`h-[16px] w-[16px] shrink-0 ${
+                        activeView === "downloads" && sidebarFilter === "unfinished"
+                          ? "text-accent"
+                          : "text-ink-3"
+                      }`}
+                      strokeWidth={1.6}
+                    />
+                    <span className="truncate font-medium">Unfinished</span>
+                  </button>
+                  <div className="flex items-center gap-1">
+                    <span className="font-mono text-[11px] tabular-nums text-ink-3">
+                      {counts.all - counts.completed}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setUnfinishedOpen((o) => !o)}
+                      aria-label="Toggle unfinished"
+                      className="rounded p-0.5 text-ink-3 hover:text-ink"
+                    >
+                      <ChevronDown
+                        className={`h-3.5 w-3.5 transition-transform duration-200 ${
+                          unfinishedOpen ? "rotate-0" : "-rotate-90"
+                        }`}
+                        strokeWidth={1.6}
+                      />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="accordion-content" data-open={unfinishedOpen}>
+                  <div className="accordion-inner">
+                    <div className="mt-0.5 space-y-0.5 pl-4">
+                      {PRIMARY_NAV.filter((n) =>
+                        ["active", "queue", "scheduled", "failed"].includes(n.filter)
+                      ).map(({ filter, label, icon: Icon, count, countTone }) => {
+                        const isActive = activeView === "downloads" && sidebarFilter === filter;
+                        return (
+                          <button
+                            key={filter}
+                            type="button"
+                            onClick={() => selectSidebarFilter(filter)}
+                            className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-left text-[12.5px] transition-colors ${
+                              isActive
+                                ? "bg-raised text-ink"
+                                : "text-ink-2 hover:bg-raised/50 hover:text-ink"
+                            }`}
+                          >
+                            <span className="flex items-center gap-2">
+                              <Icon
+                                className={`h-3.5 w-3.5 shrink-0 ${
+                                  isActive ? "text-accent" : "text-ink-3"
+                                }`}
+                                strokeWidth={1.5}
+                              />
+                              <span>{label}</span>
+                            </span>
+                            <span
+                              className={`font-mono text-[11px] tabular-nums ${
+                                countTone ?? "text-ink-3"
+                              }`}
+                            >
+                              {count}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Finished */}
+              <button
+                type="button"
+                onClick={() => selectSidebarFilter("completed")}
+                className={`flex h-9 w-full items-center justify-between rounded-xl px-2.5 text-[13px] transition-colors ${
+                  activeView === "downloads" && sidebarFilter === "completed"
+                    ? "bg-raised text-ink shadow-active"
+                    : "text-ink-2 hover:bg-raised/60 hover:text-ink"
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <CheckCircle2
+                    className={`h-[16px] w-[16px] shrink-0 ${
+                      activeView === "downloads" && sidebarFilter === "completed"
+                        ? "text-accent"
+                        : "text-ink-3"
+                    }`}
+                    strokeWidth={1.6}
+                  />
+                  <span className="font-medium">Finished</span>
+                </span>
+                <span className="font-mono text-[11px] tabular-nums text-ink-3">
+                  {counts.completed}
+                </span>
+              </button>
             </div>
           )}
         </div>
 
-        {/* Bottom pinned Settings button (clean — speed bar removed!) */}
-        <div className="shrink-0 border-t border-line p-2.5">
+        {/* Bottom CPU runtime health arc gauge + Settings */}
+        <div className="shrink-0 space-y-2 border-t border-line p-2.5">
+          {expanded && (
+            <CpuArcWidget
+              cpuPercent={cpuPercent}
+              coreCount={cpuCoreCount}
+              isLive={isDesktop}
+            />
+          )}
           <button
             type="button"
             title="Settings (Ctrl+,)"
@@ -1352,33 +1494,33 @@ export default function App() {
 
       {/* 2. CENTER COLUMN — Independent Top Bar card + Independent Main Content card */}
       <div className="flex min-w-0 flex-1 flex-col gap-2.5 overflow-hidden">
-        {/* Unified top action bar card (IDM-style single row + draggable desktop title bar) */}
+        {/* Unified compact top action bar (44px Prism-style + draggable title bar) */}
         <header
           data-tauri-drag-region
-          className="anim-shell flex h-14 shrink-0 items-center justify-between gap-2 overflow-x-auto rounded-2xl border border-line bg-sidebar px-3 shadow-bar transition-colors duration-200"
+          className="anim-shell flex h-11 shrink-0 items-center justify-between gap-2 overflow-x-auto rounded-2xl border border-line bg-sidebar px-2.5 shadow-bar transition-colors duration-200"
         >
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex shrink-0 items-center gap-0.5">
             {/* Primary + Add URL button */}
             <button
               type="button"
               onClick={() => handleOpenAddModal()}
               title="Add URL (Ctrl+N)"
-              className="zf-press mr-1.5 flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-accent px-3.5 text-[13px] font-medium text-accent-fg hover:bg-accent-hover"
+              className="zf-press mr-1.5 flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-accent px-3 text-xs font-medium text-accent-fg hover:bg-accent-hover"
             >
-              <Plus className="h-4 w-4" strokeWidth={2.25} />
+              <Plus className="h-3.5 w-3.5" strokeWidth={2.25} />
               <span className="whitespace-nowrap">Add URL</span>
             </button>
 
-            {/* Playback controls — uniform h-9 baseline (Astryx layout rule) */}
+            {/* Playback controls — compact h-8 baseline */}
             <button
               type="button"
               onClick={() => resumeIds(resumableTargets)}
               disabled={resumableTargets.length === 0}
               title="Resume selected"
               aria-label="Resume selected"
-              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
+              className="zf-press flex h-8 w-8 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
             >
-              <Play className="h-4 w-4" strokeWidth={1.6} />
+              <Play className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>
             <button
               type="button"
@@ -1386,9 +1528,9 @@ export default function App() {
               disabled={pausableTargets.length === 0}
               title="Pause selected"
               aria-label="Pause selected"
-              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
+              className="zf-press flex h-8 w-8 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
             >
-              <Pause className="h-4 w-4" strokeWidth={1.6} />
+              <Pause className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>
             <button
               type="button"
@@ -1396,9 +1538,9 @@ export default function App() {
               disabled={!hasAnyResumable}
               title="Start / resume all"
               aria-label="Start all downloads"
-              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
+              className="zf-press flex h-8 w-8 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
             >
-              <ListStart className="h-4 w-4" strokeWidth={1.6} />
+              <ListStart className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>
             <button
               type="button"
@@ -1406,12 +1548,12 @@ export default function App() {
               disabled={counts.active === 0}
               title="Stop all active"
               aria-label="Stop all active downloads"
-              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
+              className="zf-press flex h-8 w-8 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
             >
-              <Square className="h-3.5 w-3.5" strokeWidth={1.7} />
+              <Square className="h-3 w-3" strokeWidth={1.7} />
             </button>
 
-            <div className="mx-1.5 h-5 w-px bg-line" />
+            <div className="mx-1 h-4 w-px bg-line" />
 
             {/* Delete & clean */}
             <button
@@ -1420,9 +1562,9 @@ export default function App() {
               disabled={toolbarTargets.length === 0}
               title="Remove selected"
               aria-label="Remove selected"
-              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-semantic-danger disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-ink-2"
+              className="zf-press flex h-8 w-8 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-semantic-danger disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-ink-2"
             >
-              <Trash2 className="h-4 w-4" strokeWidth={1.6} />
+              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>
             <button
               type="button"
@@ -1430,12 +1572,12 @@ export default function App() {
               disabled={counts.completed === 0}
               title="Clear completed history"
               aria-label="Clear completed history"
-              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
+              className="zf-press flex h-8 w-8 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
             >
-              <CheckCheck className="h-4 w-4" strokeWidth={1.6} />
+              <CheckCheck className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>
 
-            <div className="mx-1.5 h-5 w-px bg-line" />
+            <div className="mx-1 h-4 w-px bg-line" />
 
             {/* Queues & scheduler */}
             <button
@@ -1443,29 +1585,29 @@ export default function App() {
               onClick={() => setActiveView("queue")}
               title="Queue manager"
               aria-label="Queue manager"
-              className={`zf-press flex h-9 w-9 items-center justify-center rounded-lg ${
+              className={`zf-press flex h-8 w-8 items-center justify-center rounded-lg ${
                 activeView === "queue"
                   ? "bg-accent-muted text-accent-ink"
                   : "text-ink-2 hover:bg-raised hover:text-ink"
               }`}
             >
-              <Layers className="h-4 w-4" strokeWidth={1.6} />
+              <Layers className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>
             <button
               type="button"
               onClick={() => selectSidebarFilter("scheduled")}
               title="Scheduled downloads"
               aria-label="Scheduled downloads"
-              className={`zf-press flex h-9 w-9 items-center justify-center rounded-lg ${
+              className={`zf-press flex h-8 w-8 items-center justify-center rounded-lg ${
                 activeView === "downloads" && sidebarFilter === "scheduled"
                   ? "bg-accent-muted text-accent-ink"
                   : "text-ink-2 hover:bg-raised hover:text-ink"
               }`}
             >
-              <AlarmClock className="h-4 w-4" strokeWidth={1.6} />
+              <AlarmClock className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>
 
-            <div className="mx-1.5 h-5 w-px bg-line" />
+            <div className="mx-1 h-4 w-px bg-line" />
 
             {/* Quick tools */}
             <button
@@ -1473,43 +1615,43 @@ export default function App() {
               onClick={() => openSettings("browser")}
               title="Browser extension & capture"
               aria-label="Browser extension"
-              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink"
+              className="zf-press flex h-8 w-8 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink"
             >
-              <Globe className="h-4 w-4" strokeWidth={1.6} />
+              <Globe className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>
             <button
               type="button"
               onClick={() => openSettings("network")}
               title="Speed limit & connections"
               aria-label="Speed limit and connections"
-              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink"
+              className="zf-press flex h-8 w-8 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink"
             >
-              <Gauge className="h-4 w-4" strokeWidth={1.6} />
+              <Gauge className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>
             <button
               type="button"
               onClick={() => openSettings("statistics")}
               title="Download statistics"
               aria-label="Download statistics"
-              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink"
+              className="zf-press flex h-8 w-8 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink"
             >
-              <BarChart3 className="h-4 w-4" strokeWidth={1.6} />
+              <BarChart3 className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>
             <button
               type="button"
               onClick={() => openSettings("general")}
               title="Settings (Ctrl+,)"
               aria-label="Settings"
-              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink"
+              className="zf-press flex h-8 w-8 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink"
             >
-              <Settings className="h-4 w-4" strokeWidth={1.6} />
+              <Settings className="h-3.5 w-3.5" strokeWidth={1.6} />
             </button>
           </div>
 
-          <div className="flex shrink-0 items-center gap-2">
-            <div className="relative flex w-36 items-center sm:w-48 lg:w-64">
+          <div className="flex shrink-0 items-center gap-1.5">
+            <div className="relative flex w-36 items-center sm:w-44 lg:w-56">
               <Search
-                className="pointer-events-none absolute left-3 h-4 w-4 text-ink-3"
+                className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-ink-3"
                 strokeWidth={1.5}
               />
               <input
@@ -1525,7 +1667,7 @@ export default function App() {
                 }}
                 placeholder="Search downloads"
                 aria-label="Search downloads and queue"
-                className="h-9 w-full rounded-xl border border-line-strong bg-card pl-9 pr-9 text-[13px] text-ink placeholder-ink-3 transition-colors focus:border-accent focus:outline-none md:pr-14"
+                className="h-8 w-full rounded-lg border border-line-strong bg-card pl-8 pr-8 text-xs text-ink placeholder-ink-3 transition-colors focus:border-accent focus:outline-none md:pr-12"
               />
               <div className="absolute right-2 flex items-center gap-1">
                 {searchQuery ? (
@@ -1542,11 +1684,11 @@ export default function App() {
                       aria-label="Clear search"
                       className="rounded p-0.5 text-ink-3 transition-colors hover:bg-raised hover:text-ink"
                     >
-                      <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <X className="h-3 w-3" strokeWidth={1.75} />
                     </button>
                   </>
                 ) : (
-                  <kbd className="hidden rounded border border-line-strong bg-base px-1.5 py-0.5 font-mono text-[10px] text-ink-3 md:inline">
+                  <kbd className="hidden rounded border border-line-strong bg-base px-1 py-0.5 font-mono text-[9.5px] text-ink-3 md:inline">
                     Ctrl K
                   </kbd>
                 )}
@@ -1558,7 +1700,7 @@ export default function App() {
               onClick={() => setPanelOpen((prev) => !prev)}
               title={panelOpen ? "Close right panel" : "Open right panel"}
               aria-label={panelOpen ? "Close right panel" : "Open right panel"}
-              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-line-strong bg-card text-ink-3 transition-colors hover:bg-raised hover:text-ink"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line-strong bg-card text-ink-3 transition-colors hover:bg-raised hover:text-ink"
             >
               {panelOpen ? (
                 <PanelRightClose className="h-4 w-4 text-accent-ink" strokeWidth={1.5} />
@@ -1912,10 +2054,18 @@ export default function App() {
               <span className="hidden font-mono text-[11px] text-ink-3 sm:inline">
                 {platformLabel}
               </span>
-              <div className="flex items-center gap-2 font-mono tabular-nums">
+              <div className="flex items-center gap-2 font-mono text-[11.5px] tabular-nums">
+                <Gauge className="h-3.5 w-3.5 text-accent" strokeWidth={1.7} />
                 <span className="text-ink-3">Speed</span>
-                <span className="font-medium text-accent-ink">
+                <span className="inline-flex items-center gap-0.5 font-medium text-accent-ink">
+                  <ArrowDown className="h-3 w-3" strokeWidth={2} />
                   {formatSpeed(counts.aggregateSpeed)}
+                </span>
+                <span className="hidden text-ink-3 md:inline">
+                  Peak{" "}
+                  <span className="text-ink-2">
+                    {formatSpeed(Math.max(0, ...speedSamplesKbps) * 1024)}
+                  </span>
                 </span>
               </div>
             </div>

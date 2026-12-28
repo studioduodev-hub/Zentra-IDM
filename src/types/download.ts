@@ -23,6 +23,7 @@ export type QueuePriority = "high" | "normal" | "low";
 
 export type SidebarFilter =
   | "all"
+  | "unfinished"
   | "active"
   | "queue"
   | "completed"

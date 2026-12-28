@@ -121,42 +121,25 @@ export const DownloadDetailsDrawer: React.FC<DownloadDetailsDrawerProps> = ({
         aria-label="Detail panel"
         className="anim-drawer fixed inset-y-2 right-2 z-40 flex w-[min(340px,calc(100vw-16px))] flex-col overflow-hidden rounded-2xl border border-line-strong bg-sidebar shadow-modal xl:static xl:z-auto xl:h-full xl:w-[340px] xl:shrink-0 xl:shadow-panel"
       >
-      {/* Header */}
-      <div className="flex h-14 shrink-0 items-center justify-between border-b border-line px-4">
+      {/* Header (aligned on 44px line with top bar & sidebar) */}
+      <div className="flex h-11 shrink-0 items-center justify-between border-b border-line px-3.5">
         <div className="min-w-0">
-          <div className="text-[11px] font-medium text-ink-3">
-            {item ? "Transfer details" : "Activity panel"}
-          </div>
-          <div className="truncate text-sm font-medium text-ink" title={item?.safeFilename}>
-            {item ? item.safeFilename : activity?.title ?? "Overview"}
+          <div className="truncate text-[13px] font-medium text-ink" title={item?.safeFilename}>
+            {item ? item.safeFilename : activity?.title ?? "Transfer details"}
           </div>
         </div>
         <button
           type="button"
           onClick={onClose}
           aria-label="Close detail panel"
-          className="rounded-lg p-1.5 text-ink-3 transition-colors hover:bg-raised hover:text-ink"
+          className="rounded-lg p-1 text-ink-3 transition-colors hover:bg-raised hover:text-ink"
         >
           <X className="h-4 w-4" strokeWidth={1.5} />
         </button>
       </div>
 
-      {/* Scrollable full-height body — unified 16px content line */}
-      <div className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
-        {/* System Monitors: CPU Usage + Internet Speed (smooth live graphs) */}
-        <CpuMonitorWidget
-          samples={cpuSamples}
-          currentPercent={cpuPercent}
-          coreCount={cpuCoreCount}
-          isLive={isDesktop}
-        />
-
-        <SpeedMonitorWidget
-          samplesKbps={speedSamplesKbps}
-          currentKbps={speedCurrentKbps}
-          isLive={isDesktop}
-          scaleMode={speedScaleMode}
-        />
+      {/* Scrollable body — details/progress/activity cleanly at top */}
+      <div className="flex-1 space-y-3 overflow-y-auto p-3.5 text-xs">
 
         {/* Recent action feedback card (triggered by Pause / Resume / Remove / Stop All) */}
         {activity && ActIcon && actMeta && (
@@ -457,6 +440,23 @@ export const DownloadDetailsDrawer: React.FC<DownloadDetailsDrawerProps> = ({
             </div>
           </div>
         )}
+      </div>
+
+      {/* Live monitors anchored cleanly at bottom (Prism-style) */}
+      <div className="shrink-0 space-y-2 border-t border-line bg-base/40 p-3">
+        <CpuMonitorWidget
+          samples={cpuSamples}
+          currentPercent={cpuPercent}
+          coreCount={cpuCoreCount}
+          isLive={isDesktop}
+        />
+
+        <SpeedMonitorWidget
+          samplesKbps={speedSamplesKbps}
+          currentKbps={speedCurrentKbps}
+          isLive={isDesktop}
+          scaleMode={speedScaleMode}
+        />
       </div>
 
       {/* Bottom panel footer */}
