@@ -1,0 +1,208 @@
+/* Minimal floating Zentra pill + compact dropdown only (no injected modal on YouTube) */
+.zentra-yt-anchor,
+.zentra-yt-anchor * {
+  box-sizing: border-box;
+  font-family: "Inter", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+}
+
+.zentra-yt-anchor {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 2050;
+  pointer-events: auto;
+}
+
+.zentra-yt-anchor.zentra-yt-above {
+  top: -16px;
+  right: 14px;
+}
+
+.zentra-yt-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.zentra-yt-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 34px;
+  padding: 0 13px 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #181b1f;
+  color: #f8fafc;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.28);
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms ease, border-color 150ms ease, box-shadow 180ms ease;
+}
+
+.zentra-yt-btn:hover {
+  transform: translateY(-1px);
+  background: #22262c;
+  border-color: rgba(16, 185, 129, 0.55);
+  box-shadow: 0 12px 26px rgba(0, 0, 0, 0.34);
+}
+
+.zentra-yt-btn:active {
+  transform: scale(0.96);
+}
+
+.zentra-yt-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #181b1f;
+  color: #cbd5e1;
+  cursor: pointer;
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.28);
+  transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms ease, color 150ms ease;
+}
+
+.zentra-yt-close:hover {
+  transform: translateY(-1px);
+  background: #22262c;
+  color: #ffffff;
+}
+
+.zentra-yt-close:active {
+  transform: scale(0.94);
+}
+
+.zentra-yt-chevron {
+  width: 13px;
+  height: 13px;
+  color: #cbd5e1;
+  transition: transform 160ms ease;
+}
+
+.zentra-yt-btn[aria-expanded="true"] .zentra-yt-chevron {
+  transform: rotate(180deg);
+}
+
+@keyframes zt-dd-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.zt-dd-menu {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  width: min(268px, calc(100vw - 24px));
+  max-height: min(360px, calc(100vh - 110px));
+  overflow-y: auto;
+  overflow-x: hidden;
+  border-radius: 12px;
+  border: 1px solid rgba(17, 22, 19, 0.14);
+  background: #ffffff;
+  box-shadow: 0 16px 38px rgba(0, 0, 0, 0.24);
+  padding: 5px;
+  animation: zt-dd-in 170ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.zt-dd-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 9px 7px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #111613;
+  border-bottom: 1px solid #ecefee;
+  margin-bottom: 4px;
+}
+
+.zt-dd-sub {
+  font-weight: 500;
+  color: #637069;
+}
+
+.zt-dd-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 9px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: #111613;
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.zt-dd-item:hover {
+  background: rgba(5, 150, 105, 0.1);
+}
+
+.zt-dd-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+}
+
+.zt-dd-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.zt-dd-badge {
+  flex-shrink: 0;
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: #eaeef0;
+  color: #3f4b44;
+}
+
+.zt-dd-badge.audio {
+  background: rgba(5, 150, 105, 0.14);
+  color: #047857;
+}
+
+.zt-dd-divider {
+  height: 1px;
+  background: #ecefee;
+  margin: 4px 6px;
+}
+
+.zt-dd-foot {
+  padding: 5px 8px 3px;
+  font-size: 10.5px;
+  color: #637069;
+  text-align: center;
+  border-top: 1px solid #f0f3f1;
+  margin-top: 3px;
+}
+
+.zt-dd-foot.ok {
+  color: #047857;
+  font-weight: 500;
+}
+
+.zt-dd-foot.err {
+  color: #dc2626;
+}

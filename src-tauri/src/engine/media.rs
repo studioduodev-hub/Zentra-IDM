@@ -1,0 +1,390 @@
+//! Optional `yt-dlp` + `ffmpeg` media integration for Zentra.
+//!
+//! Uses system-installed `yt-dlp` and `ffmpeg` binaries (never `ytdl-core`)
+//! for authorized, non-DRM HTTP/HTTPS media downloads across Windows, macOS,
+//! and Linux. All URLs are validated via `crate::security::validate_http_url`
+//! and passed after `--` to prevent argument injection.
+
+use crate::engine::{emit_updated, ProgressPayload};
+use crate::security;
+use crate::storage::{Database, DownloadRecord};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::Command;
+use tauri::{AppHandle, Emitter};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaToolsStatus {
+    pub ytdlp_available: bool,
+    pub ytdlp_version: Option<String>,
+    pub ffmpeg_available: bool,
+    pub ffmpeg_version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaFormatOption {
+    pub format_id: String,
+    pub ext: String,
+    pub label: String,
+    pub height: Option<u64>,
+    pub filesize: Option<u64>,
+    pub has_video: bool,
+    pub has_audio: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaInfoResult {
+    pub valid: bool,
+    pub title: Option<String>,
+    pub host: Option<String>,
+    pub duration_sec: Option<f64>,
+    pub formats: Vec<MediaFormatOption>,
+    pub error: Option<String>,
+}
+
+/// Checks whether `yt-dlp` and `ffmpeg` are available on the user's PATH.
+pub fn check_media_tools() -> MediaToolsStatus {
+    let ytdlp_version = std::process::Command::new("yt-dlp")
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let ffmpeg_version = std::process::Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next()
+                .map(|line| line.trim().to_string())
+        })
+        .filter(|s| !s.is_empty());
+
+    MediaToolsStatus {
+        ytdlp_available: ytdlp_version.is_some(),
+        ytdlp_version,
+        ffmpeg_available: ffmpeg_version.is_some(),
+        ffmpeg_version,
+    }
+}
+
+fn friendly_media_error(raw: &str) -> String {
+    let s = raw.to_lowercase();
+    if s.contains("not a bot")
+        || s.contains("sign in to confirm")
+        || s.contains("confirm you’re not a bot")
+        || s.contains("confirm you're not a bot")
+        || s.contains("captcha")
+    {
+        return "Can't download this video — the site asked for sign-in verification.".to_string();
+    }
+    if s.contains("private video")
+        || s.contains("video unavailable")
+        || s.contains("has been removed")
+        || s.contains("deleted")
+    {
+        return "Can't download — this video is unavailable or private.".to_string();
+    }
+    if s.contains("age")
+        || s.contains("members-only")
+        || s.contains("members only")
+        || s.contains("sign in")
+        || s.contains("login required")
+    {
+        return "Can't download — this video requires signing in.".to_string();
+    }
+    if s.contains("not available in your country") || s.contains("blocked it") {
+        return "Can't download — this video is restricted in your region.".to_string();
+    }
+    if s.contains("timed out") || s.contains("429") || s.contains("503") || s.contains("dns") {
+        return "Can't reach this link right now. Please try again shortly.".to_string();
+    }
+    "Can't download this link. Please check the URL or try another video.".to_string()
+}
+
+/// Fetches available non-DRM formats for a validated HTTP/HTTPS URL via `yt-dlp -J`.
+pub async fn fetch_media_formats(raw_url: &str) -> MediaInfoResult {
+    let parsed = match security::validate_http_url(raw_url) {
+        Ok(u) => u,
+        Err(err) => {
+            return MediaInfoResult {
+                valid: false,
+                title: None,
+                host: None,
+                duration_sec: None,
+                formats: Vec::new(),
+                error: Some(err.to_string()),
+            };
+        }
+    };
+
+    let host = parsed.host_str().map(|s| s.to_string());
+    let output = match Command::new("yt-dlp")
+        .args(["-J", "--no-playlist", "--no-warnings", "--"])
+        .arg(parsed.as_str())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .await
+    {
+        Ok(o) => o,
+        Err(_) => {
+            return MediaInfoResult {
+                valid: false,
+                title: None,
+                host,
+                duration_sec: None,
+                formats: Vec::new(),
+                error: Some("Media engine isn't available on this PC.".to_string()),
+            };
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return MediaInfoResult {
+            valid: false,
+            title: None,
+            host,
+            duration_sec: None,
+            formats: Vec::new(),
+            error: Some(friendly_media_error(&stderr)),
+        };
+    }
+
+    let json: serde_json::Value = match serde_json::from_slice(&output.stdout) {
+        Ok(v) => v,
+        Err(_) => {
+            return MediaInfoResult {
+                valid: false,
+                title: None,
+                host,
+                duration_sec: None,
+                formats: Vec::new(),
+                error: Some("Can't read video details right now. Please try again.".to_string()),
+            };
+        }
+    };
+
+    let title = json
+        .get("title")
+        .and_then(|v| v.as_str())
+        .map(|s| security::sanitize_filename(s));
+    let duration_sec = json.get("duration").and_then(|v| v.as_f64());
+
+    let mut formats = Vec::new();
+    if let Some(arr) = json.get("formats").and_then(|v| v.as_array()) {
+        for f in arr {
+            let format_id = match f.get("format_id").and_then(|v| v.as_str()) {
+                Some(s) => s.to_string(),
+                None => continue,
+            };
+            let ext = f
+                .get("ext")
+                .and_then(|v| v.as_str())
+                .unwrap_or("mp4")
+                .to_string();
+            let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
+            let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
+            let has_video = vcodec != "none";
+            let has_audio = acodec != "none";
+            let height = f.get("height").and_then(|v| v.as_u64());
+            let filesize = f
+                .get("filesize")
+                .and_then(|v| v.as_u64())
+                .or_else(|| f.get("filesize_approx").and_then(|v| v.as_u64()));
+
+            let label = match (has_video, has_audio, height) {
+                (true, true, Some(h)) => format!("{h}p ({ext})"),
+                (true, false, Some(h)) => format!("{h}p video-only ({ext})"),
+                (false, true, _) => format!("Audio only ({ext})"),
+                _ => format!("{format_id} ({ext})"),
+            };
+
+            formats.push(MediaFormatOption {
+                format_id,
+                ext,
+                label,
+                height,
+                filesize,
+                has_video,
+                has_audio,
+            });
+        }
+    }
+
+    // Keep list concise: prioritize highest heights + audio options
+    formats.reverse();
+    formats.truncate(16);
+
+    MediaInfoResult {
+        valid: true,
+        title,
+        host,
+        duration_sec,
+        formats,
+        error: None,
+    }
+}
+
+/// Parses a structured progress line emitted by `--progress-template`.
+/// Format: `ZENTRA|<downloaded>|<total>|<total_estimate>|<speed>`
+pub fn parse_ytdlp_progress_line(line: &str) -> Option<(u64, Option<u64>, u64)> {
+    let rest = line.trim().strip_prefix("ZENTRA|")?;
+    let parts: Vec<&str> = rest.split('|').collect();
+    if parts.len() < 4 {
+        return None;
+    }
+
+    let downloaded = parse_num_u64(parts[0]).unwrap_or(0);
+    let total = parse_num_u64(parts[1]).or_else(|| parse_num_u64(parts[2]));
+    let speed = parse_num_u64(parts[3]).unwrap_or(0);
+    Some((downloaded, total, speed))
+}
+
+fn parse_num_u64(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "NA" || trimmed == "None" {
+        return None;
+    }
+    trimmed.parse::<f64>().ok().map(|v| v.max(0.0).round() as u64)
+}
+
+/// Runs a safe `yt-dlp` download and streams real progress updates to the UI.
+pub async fn run_ytdlp_download(
+    app: &AppHandle,
+    db: &Arc<Database>,
+    record: &DownloadRecord,
+    format_id: Option<&str>,
+) -> Result<(), (String, String)> {
+    let parsed = security::validate_http_url(&record.url)
+        .map_err(|e| ("INVALID_URL".to_string(), e.to_string()))?;
+
+    let final_path = PathBuf::from(&record.destination);
+    if let Some(parent) = final_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| ("IO_ERROR".to_string(), format!("Cannot create folder: {e}")))?;
+    }
+
+    let _ = db.update_status(&record.id, "downloading", None, None);
+    emit_updated(app, db, &record.id);
+
+    let mut cmd = Command::new("yt-dlp");
+    cmd.arg("--no-playlist")
+        .arg("--newline")
+        .arg("--no-warnings")
+        .arg("--embed-metadata")
+        .arg("--embed-thumbnail")
+        .arg("--convert-thumbnails")
+        .arg("jpg")
+        .arg("--progress-template")
+        .arg("download:ZENTRA|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s")
+        .arg("-o")
+        .arg(&final_path);
+
+    if record.category.eq_ignore_ascii_case("music") {
+        cmd.args(["-x", "--audio-format", "mp3", "--audio-quality", "0"]);
+    } else {
+        cmd.args(["--merge-output-format", "mp4"]);
+    }
+
+    if let Some(fmt) = format_id.filter(|s| !s.trim().is_empty()) {
+        cmd.arg("-f").arg(fmt);
+    }
+
+    cmd.arg("--")
+        .arg(parsed.as_str())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| ("MEDIA_MISSING".to_string(), "Media engine isn't available on this PC.".to_string()))?;
+
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            let mut buf = String::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                if buf.len() < 4000 {
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
+            }
+            buf
+        })
+    });
+
+    if let Some(stdout) = child.stdout.take() {
+        let mut lines = BufReader::new(stdout).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some((downloaded, total, speed)) = parse_ytdlp_progress_line(&line) {
+                let _ = db.update_progress(&record.id, downloaded, total, "downloading");
+                let _ = app.emit(
+                    "download-progress",
+                    ProgressPayload {
+                        id: record.id.clone(),
+                        downloaded_bytes: downloaded,
+                        total_bytes: total,
+                        speed_bytes_per_sec: speed,
+                        status: "downloading".to_string(),
+                    },
+                );
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .await
+        .map_err(|_| ("MEDIA_FAILED".to_string(), "Can't download this link right now.".to_string()))?;
+
+    let stderr_text = match stderr_handle {
+        Some(h) => h.await.unwrap_or_default(),
+        None => String::new(),
+    };
+
+    if !status.success() {
+        return Err((
+            "MEDIA_FAILED".to_string(),
+            friendly_media_error(&stderr_text),
+        ));
+    }
+
+    let final_size = tokio::fs::metadata(&final_path)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(record.downloaded_bytes);
+    let _ = db.update_progress(&record.id, final_size, Some(final_size), "completed");
+    db.log_event(Some(&record.id), "completed", "Media download finished via yt-dlp.");
+    emit_updated(app, db, &record.id);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_progress_template_lines() {
+        let parsed = parse_ytdlp_progress_line("ZENTRA|1048576|4194304|NA|524288.5").unwrap();
+        assert_eq!(parsed, (1048576, Some(4194304), 524289));
+
+        let est = parse_ytdlp_progress_line("ZENTRA|2000|NA|8000|1000").unwrap();
+        assert_eq!(est, (2000, Some(8000), 1000));
+
+        assert!(parse_ytdlp_progress_line("[download] 12.3%").is_none());
+    }
+}

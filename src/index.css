@@ -1,0 +1,273 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* Single cohesive Light Mode palette:
+   #DFE4E7 outer canvas → #F7F8F9 floating panels → #FFFFFF elevated cards */
+:root {
+  color-scheme: light;
+  --zf-canvas-rgb: 223 228 231;
+  --zf-sidebar-rgb: 247 248 249;
+  --zf-base-rgb: 247 248 249;
+  --zf-card-rgb: 255 255 255;
+  --zf-raised-rgb: 234 238 240;
+  --zf-ink-rgb: 17 24 20;
+  --zf-ink-2-rgb: 66 77 71;
+  --zf-ink-3-rgb: 98 110 103;
+  --zf-accent-rgb: 5 150 105;
+  --zf-accent-hover-rgb: 4 120 87;
+  --zf-accent-ink-rgb: 4 120 87;
+  --zf-accent-fg-rgb: 255 255 255;
+  --zf-warn-rgb: 180 83 9;
+  --zf-danger-rgb: 220 38 38;
+
+  --zf-line: rgba(17, 24, 20, 0.10);
+  --zf-line-strong: rgba(17, 24, 20, 0.17);
+  --zf-accent-muted: rgba(5, 150, 105, 0.10);
+  --zf-accent-line: rgba(5, 150, 105, 0.34);
+  --zf-warn-muted: rgba(180, 83, 9, 0.10);
+  --zf-danger-muted: rgba(220, 38, 38, 0.09);
+
+  --zf-scrollbar-track: #edf0f2;
+  --zf-scrollbar-thumb: #c5cdd2;
+  --zf-scrollbar-thumb-hover: #a6b1b8;
+  --zf-shadow-panel: 0 8px 24px rgba(15, 23, 18, 0.08), 0 1px 2px rgba(15, 23, 18, 0.05);
+  --zf-shadow-bar: 0 6px 18px rgba(15, 23, 18, 0.07), 0 1px 2px rgba(15, 23, 18, 0.04);
+  --zf-shadow-menu: 0 14px 32px rgba(15, 23, 18, 0.14), 0 2px 6px rgba(15, 23, 18, 0.05);
+  --zf-shadow-modal: 0 24px 60px rgba(15, 23, 18, 0.18), 0 4px 12px rgba(15, 23, 18, 0.06);
+  --zf-active-inset: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --zf-backdrop: rgba(15, 23, 18, 0.28);
+  --zf-check-bg: #ffffff;
+  --zf-check-border: rgba(17, 24, 20, 0.28);
+  --zf-graph-bg: #f1f4f5;
+  --zf-graph-grid: rgba(17, 24, 20, 0.09);
+  --zf-logo-bg: #ffffff;
+  --zf-logo-border: rgba(5, 150, 105, 0.28);
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+  }
+
+  body {
+    background-color: rgb(var(--zf-canvas-rgb));
+    color: rgb(var(--zf-ink-rgb));
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  ::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: var(--zf-scrollbar-track);
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: var(--zf-scrollbar-thumb);
+    border-radius: 9999px;
+    border: 2px solid var(--zf-scrollbar-track);
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: var(--zf-scrollbar-thumb-hover);
+  }
+
+  :focus-visible {
+    outline: 2px solid rgb(var(--zf-accent-rgb));
+    outline-offset: 2px;
+  }
+}
+
+/* Smooth GPU-composited UI animations (transform + opacity only) */
+@keyframes zf-dropdown-in {
+  from {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes zf-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes zf-backdrop-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes zf-view-in {
+  from {
+    opacity: 0;
+    transform: translateY(5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes zf-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes zf-shell-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes zf-drawer-in {
+  from {
+    opacity: 0;
+    transform: translateX(18px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes zf-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.anim-dropdown {
+  transform-origin: top center;
+  animation: zf-dropdown-in 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-dropdown-left {
+  transform-origin: top left;
+  animation: zf-dropdown-in 210ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-modal {
+  animation: zf-modal-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-backdrop {
+  background-color: var(--zf-backdrop);
+  backdrop-filter: blur(2px);
+  animation: zf-backdrop-in 180ms ease-out both;
+}
+
+.anim-view {
+  animation: zf-view-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-row {
+  animation: zf-row-in 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-shell {
+  animation: zf-shell-in 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-drawer {
+  animation: zf-drawer-in 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.anim-toast {
+  animation: zf-toast-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Tactile micro-press feedback on buttons without changing colors or layout */
+.zf-press {
+  transition: transform 120ms cubic-bezier(0.22, 1, 0.36, 1), background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.zf-press:not(:disabled):active {
+  transform: scale(0.97);
+}
+
+@keyframes zf-connecting-slide {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.anim-connecting {
+  width: 38%;
+  animation: zf-connecting-slide 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.accordion-content {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms ease;
+}
+
+.accordion-content[data-open="true"] {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+
+.accordion-inner {
+  overflow: hidden;
+}
+
+.reduce-motion *,
+.reduce-motion *::before,
+.reduce-motion *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

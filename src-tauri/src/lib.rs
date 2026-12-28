@@ -1,0 +1,659 @@
+pub mod bridge;
+pub mod engine;
+pub mod security;
+pub mod storage;
+
+use engine::media::{self, MediaInfoResult, MediaToolsStatus};
+use engine::{ControlSignal, DownloadEngine, EngineConfig, ProbeResult};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use storage::{Database, DownloadRecord};
+use sysinfo::{Disks, System};
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Manager, State, WindowEvent,
+};
+use uuid::Uuid;
+
+pub struct AppState {
+    pub db: Arc<Database>,
+    pub engine: Arc<DownloadEngine>,
+    pub sys: Mutex<System>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CpuUsageInfo {
+    pub usage_percent: f32,
+    pub core_count: usize,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformInfo {
+    pub os: String,
+    pub arch: String,
+    pub default_download_dir: String,
+    pub app_version: String,
+    pub phase: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskSpaceInfo {
+    pub mount_point: String,
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+    pub used_bytes: u64,
+    pub used_percent: u8,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UrlCheckResult {
+    pub valid: bool,
+    pub normalized_url: Option<String>,
+    pub host: Option<String>,
+    pub suggested_filename: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartDownloadRequest {
+    pub url: String,
+    pub filename: String,
+    pub folder: String,
+    pub category: String,
+    pub start_paused: bool,
+    pub smart_sort: Option<bool>,
+    pub total_bytes: Option<u64>,
+    pub accepts_ranges: bool,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub content_type: Option<String>,
+}
+
+fn default_zentra_root() -> PathBuf {
+    dirs::download_dir()
+        .or_else(dirs::home_dir)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Zentra")
+}
+
+fn ensure_zentra_subfolders(root: &PathBuf) {
+    let folders = [
+        "Applications",
+        "Videos",
+        "Pictures",
+        "Music",
+        "Documents",
+        "Games",
+        "Others",
+    ];
+    for name in folders {
+        let _ = std::fs::create_dir_all(root.join(name));
+    }
+}
+
+#[tauri::command]
+fn get_platform_info() -> PlatformInfo {
+    let zentra_dir = default_zentra_root();
+    ensure_zentra_subfolders(&zentra_dir);
+
+    PlatformInfo {
+        os: std::env::consts::OS.to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        default_download_dir: zentra_dir.to_string_lossy().to_string(),
+        app_version: env!("CARGO_PKG_VERSION").to_string(),
+        phase: "phase-3-smart-folders-media".to_string(),
+    }
+}
+
+#[tauri::command]
+fn get_disk_space_info(target_path: Option<String>) -> Option<DiskSpaceInfo> {
+    let path_str = target_path
+        .or_else(|| dirs::download_dir().map(|p| p.to_string_lossy().to_string()))
+        .unwrap_or_default();
+
+    let disks = Disks::new_with_refreshed_list();
+    let mut best_match = None;
+    let mut best_len = 0usize;
+
+    for disk in &disks {
+        let mount = disk.mount_point().to_string_lossy().to_string();
+        if !path_str.is_empty()
+            && path_str
+                .to_lowercase()
+                .starts_with(&mount.to_lowercase())
+            && mount.len() > best_len
+        {
+            best_len = mount.len();
+            best_match = Some(disk);
+        }
+    }
+
+    let disk = best_match.or_else(|| disks.list().first())?;
+    let total = disk.total_space();
+    let available = disk.available_space();
+    let used = total.saturating_sub(available);
+    let used_percent = if total > 0 {
+        ((used as f64 / total as f64) * 100.0).round().clamp(0.0, 100.0) as u8
+    } else {
+        0
+    };
+
+    Some(DiskSpaceInfo {
+        mount_point: disk.mount_point().to_string_lossy().to_string(),
+        total_bytes: total,
+        available_bytes: available,
+        used_bytes: used,
+        used_percent,
+    })
+}
+
+#[tauri::command]
+fn get_system_cpu_usage(state: State<'_, AppState>) -> CpuUsageInfo {
+    let mut sys = match state.sys.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    sys.refresh_cpu_usage();
+    let usage = sys.global_cpu_usage().clamp(0.0, 100.0);
+    let cores = sys.cpus().len();
+    CpuUsageInfo {
+        usage_percent: usage,
+        core_count: cores,
+    }
+}
+
+#[tauri::command]
+fn validate_download_url(raw_url: String) -> UrlCheckResult {
+    match security::validate_http_url(&raw_url) {
+        Ok(parsed) => {
+            let host = parsed.host_str().map(|s| s.to_string());
+            let suggested_filename = security::extract_safe_filename_from_url(&parsed);
+            UrlCheckResult {
+                valid: true,
+                normalized_url: Some(parsed.to_string()),
+                host,
+                suggested_filename: Some(suggested_filename),
+                error: None,
+            }
+        }
+        Err(err) => UrlCheckResult {
+            valid: false,
+            normalized_url: None,
+            host: None,
+            suggested_filename: None,
+            error: Some(err.to_string()),
+        },
+    }
+}
+
+#[tauri::command]
+fn sanitize_download_filename(name: String) -> String {
+    security::sanitize_filename(&name)
+}
+
+#[tauri::command]
+async fn probe_download_url(
+    state: State<'_, AppState>,
+    raw_url: String,
+) -> Result<ProbeResult, String> {
+    Ok(state.engine.probe_url(&raw_url).await)
+}
+
+#[tauri::command]
+fn list_downloads(state: State<'_, AppState>) -> Result<Vec<DownloadRecord>, String> {
+    state.db.list_downloads()
+}
+
+#[tauri::command]
+async fn start_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: StartDownloadRequest,
+) -> Result<DownloadRecord, String> {
+    let parsed = security::validate_http_url(&request.url).map_err(|e| e.to_string())?;
+    let host = parsed.host_str().unwrap_or("unknown").to_string();
+    let safe_name = security::sanitize_filename(&request.filename);
+
+    let root_dir = if request.folder.trim().is_empty() {
+        default_zentra_root()
+    } else {
+        PathBuf::from(request.folder.trim())
+    };
+    let resolved_category = if request.category.trim().is_empty() {
+        security::detect_category_from_filename(&safe_name).to_string()
+    } else {
+        request.category.trim().to_ascii_lowercase()
+    };
+    let smart_sort = request.smart_sort.unwrap_or(true);
+    let target_dir = security::resolve_smart_folder(&root_dir, &resolved_category, smart_sort);
+    std::fs::create_dir_all(&target_dir)
+        .map_err(|e| format!("Could not create target subfolder: {e}"))?;
+
+    let safe_dest = security::resolve_safe_destination(&target_dir, &safe_name)
+        .ok_or_else(|| "Invalid destination path.".to_string())?;
+    let final_dest = engine::resolve_non_conflicting_path(&safe_dest);
+    let final_filename = final_dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&safe_name)
+        .to_string();
+    let temp_path = format!("{}.zentra.part", final_dest.to_string_lossy());
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let status = if request.start_paused {
+        "paused".to_string()
+    } else {
+        "queued".to_string()
+    };
+
+    let record = DownloadRecord {
+        id: Uuid::new_v4().to_string(),
+        url: parsed.to_string(),
+        host,
+        safe_filename: final_filename,
+        destination: final_dest.to_string_lossy().to_string(),
+        temp_path,
+        category: resolved_category,
+        status,
+        total_bytes: request.total_bytes,
+        downloaded_bytes: 0,
+        speed_bytes_per_sec: 0,
+        accepts_ranges: request.accepts_ranges,
+        etag: request.etag,
+        last_modified: request.last_modified,
+        content_type: request.content_type,
+        priority: "normal".to_string(),
+        queue_position: 999,
+        scheduled_at: None,
+        error_code: None,
+        error_message: None,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+
+    state.db.insert_download(&record)?;
+    state.db.log_event(Some(&record.id), "added", "Download added by user.");
+
+    if !request.start_paused {
+        state
+            .engine
+            .spawn_download(app.clone(), state.db.clone(), record.clone(), false)
+            .await?;
+    }
+
+    Ok(state
+        .db
+        .get_download(&record.id)?
+        .unwrap_or(record))
+}
+
+#[tauri::command]
+async fn pause_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    let sent = state.engine.send_control(&id, ControlSignal::Pause).await;
+    if !sent {
+        state.db.update_status(&id, "paused", None, None)?;
+        engine::emit_updated(&app, &state.db, &id);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn resume_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    let rec = state
+        .db
+        .get_download(&id)?
+        .ok_or_else(|| "Download record not found.".to_string())?;
+    if rec.status == "completed" {
+        return Ok(());
+    }
+    state
+        .engine
+        .spawn_download(app, state.db.clone(), rec, true)
+        .await
+}
+
+#[tauri::command]
+async fn cancel_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    delete_partial: bool,
+) -> Result<(), String> {
+    let rec_opt = state.db.get_download(&id)?;
+    let sent = state.engine.send_control(&id, ControlSignal::Cancel).await;
+    if !sent {
+        state.db.update_status(&id, "cancelled", None, None)?;
+        engine::emit_updated(&app, &state.db, &id);
+    }
+    if delete_partial {
+        if let Some(rec) = rec_opt {
+            let p = PathBuf::from(&rec.temp_path);
+            if p.exists() {
+                let _ = tokio::fs::remove_file(&p).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn pause_all_downloads(state: State<'_, AppState>) -> Result<usize, String> {
+    Ok(state.engine.pause_all().await)
+}
+
+#[tauri::command]
+async fn remove_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let _ = state.engine.send_control(&id, ControlSignal::Cancel).await;
+    // Never delete completed files from disk when removing history (PRD Section 5.5).
+    state.db.delete_download(&id)
+}
+
+#[tauri::command]
+fn update_download_category(
+    state: State<'_, AppState>,
+    id: String,
+    category: String,
+) -> Result<(), String> {
+    state.db.update_category(&id, &category)
+}
+
+#[tauri::command]
+fn update_download_priority(
+    state: State<'_, AppState>,
+    id: String,
+    priority: String,
+) -> Result<(), String> {
+    state.db.update_priority(&id, &priority)
+}
+
+#[tauri::command]
+fn update_queue_order(state: State<'_, AppState>, ordered_ids: Vec<String>) -> Result<(), String> {
+    state.db.update_queue_order(&ordered_ids)
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    state.db.load_settings()
+}
+
+#[tauri::command]
+fn save_settings(state: State<'_, AppState>, settings_json: String) -> Result<(), String> {
+    state.db.save_settings(&settings_json)
+}
+
+#[tauri::command]
+fn check_media_tools() -> MediaToolsStatus {
+    media::check_media_tools()
+}
+
+#[tauri::command]
+async fn fetch_media_formats(raw_url: String) -> Result<MediaInfoResult, String> {
+    Ok(media::fetch_media_formats(&raw_url).await)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StartMediaDownloadRequest {
+    pub url: String,
+    pub filename: String,
+    pub folder: String,
+    pub category: String,
+    pub smart_sort: Option<bool>,
+    pub format_id: Option<String>,
+}
+
+#[tauri::command]
+async fn start_media_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: StartMediaDownloadRequest,
+) -> Result<DownloadRecord, String> {
+    let parsed = security::validate_http_url(&request.url).map_err(|e| e.to_string())?;
+    let host = parsed.host_str().unwrap_or("unknown").to_string();
+    let safe_name = security::sanitize_filename(&request.filename);
+
+    let root_dir = if request.folder.trim().is_empty() {
+        default_zentra_root()
+    } else {
+        PathBuf::from(request.folder.trim())
+    };
+    let resolved_category = if request.category.trim().is_empty() {
+        security::detect_category_from_filename(&safe_name).to_string()
+    } else {
+        request.category.trim().to_ascii_lowercase()
+    };
+    let smart_sort = request.smart_sort.unwrap_or(true);
+    let target_dir = security::resolve_smart_folder(&root_dir, &resolved_category, smart_sort);
+    std::fs::create_dir_all(&target_dir)
+        .map_err(|e| format!("Could not create target subfolder: {e}"))?;
+
+    let safe_dest = security::resolve_safe_destination(&target_dir, &safe_name)
+        .ok_or_else(|| "Invalid destination path.".to_string())?;
+    let final_dest = engine::resolve_non_conflicting_path(&safe_dest);
+    let final_filename = final_dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&safe_name)
+        .to_string();
+
+    let now = chrono::Utc::now().to_rfc3339();
+    let record = DownloadRecord {
+        id: Uuid::new_v4().to_string(),
+        url: parsed.to_string(),
+        host,
+        safe_filename: final_filename,
+        destination: final_dest.to_string_lossy().to_string(),
+        temp_path: format!("{}.part", final_dest.to_string_lossy()),
+        category: resolved_category,
+        status: "queued".to_string(),
+        total_bytes: None,
+        downloaded_bytes: 0,
+        speed_bytes_per_sec: 0,
+        accepts_ranges: false,
+        etag: None,
+        last_modified: None,
+        content_type: None,
+        priority: "normal".to_string(),
+        queue_position: 999,
+        scheduled_at: None,
+        error_code: None,
+        error_message: None,
+        created_at: now.clone(),
+        updated_at: now,
+    };
+
+    state.db.insert_download(&record)?;
+    state.db.log_event(Some(&record.id), "added", "Media download queued via yt-dlp.");
+
+    let db = state.db.clone();
+    let app_clone = app.clone();
+    let rec_clone = record.clone();
+    let format_id = request.format_id.clone();
+
+    tokio::spawn(async move {
+        if let Err((code, msg)) =
+            media::run_ytdlp_download(&app_clone, &db, &rec_clone, format_id.as_deref()).await
+        {
+            let _ = db.update_status(&rec_clone.id, "failed", Some(&code), Some(&msg));
+            db.log_event(Some(&rec_clone.id), "failed", &msg);
+            engine::emit_updated(&app_clone, &db, &rec_clone.id);
+        }
+    });
+
+    Ok(record)
+}
+
+#[tauri::command]
+async fn update_engine_config(
+    state: State<'_, AppState>,
+    config: EngineConfig,
+) -> Result<(), String> {
+    state.engine.update_config(config).await;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_download_folder(path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    let target_dir = if p.is_dir() {
+        p.clone()
+    } else {
+        p.parent()
+            .map(|parent| parent.to_path_buf())
+            .ok_or_else(|| "Folder path not found.".to_string())?
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        if p.is_file() {
+            std::process::Command::new("explorer")
+                .arg("/select,")
+                .arg(&p)
+                .spawn()
+                .map_err(|e| format!("Could not open folder: {e}"))?;
+        } else {
+            std::process::Command::new("explorer")
+                .arg(&target_dir)
+                .spawn()
+                .map_err(|e| format!("Could not open folder: {e}"))?;
+        }
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        if p.is_file() {
+            cmd.arg("-R").arg(&p);
+        } else {
+            cmd.arg(&target_dir);
+        }
+        cmd.spawn()
+            .map_err(|e| format!("Could not open folder: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&target_dir)
+            .spawn()
+            .map_err(|e| format!("Could not open folder: {e}"))?;
+        return Ok(());
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .setup(|app| {
+            let data_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| {
+                    dirs::data_local_dir()
+                        .unwrap_or_else(std::env::temp_dir)
+                        .join("zentra")
+                });
+            ensure_zentra_subfolders(&default_zentra_root());
+            let db_path = data_dir.join("zentra.db");
+            let db = Arc::new(Database::open(&db_path)?);
+            let engine = Arc::new(DownloadEngine::new()?);
+            let mut sys = System::new();
+            sys.refresh_cpu_usage();
+
+            app.manage(AppState {
+                db,
+                engine,
+                sys: Mutex::new(sys),
+            });
+            bridge::spawn_bridge_server(app.handle().clone());
+
+            // System tray: keep Zentra running quietly in the background
+            let show_item = MenuItem::with_id(app, "show", "Open Zentra", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit Zentra", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+            let mut tray_builder = TrayIconBuilder::new()
+                .menu(&tray_menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "quit" => app.exit(0),
+                    "show" => {
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(window) = app.get_webview_window("main") {
+                            let _ = window.show();
+                            let _ = window.set_focus();
+                        }
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray_builder = tray_builder.icon(icon.clone());
+            }
+            let _tray = tray_builder.build(app)?;
+
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            // Closing window hides to system tray so downloads continue in background
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let _ = window.hide();
+                api.prevent_close();
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_platform_info,
+            get_disk_space_info,
+            get_system_cpu_usage,
+            validate_download_url,
+            sanitize_download_filename,
+            probe_download_url,
+            list_downloads,
+            start_download,
+            pause_download,
+            resume_download,
+            cancel_download,
+            pause_all_downloads,
+            remove_download,
+            update_download_category,
+            update_download_priority,
+            update_queue_order,
+            get_settings,
+            save_settings,
+            update_engine_config,
+            check_media_tools,
+            fetch_media_formats,
+            start_media_download,
+            open_download_folder,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Zentra");
+}

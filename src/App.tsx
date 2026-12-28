@@ -1,0 +1,1989 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import {
+  apiClearStats,
+  apiGetCpuUsage,
+  apiGetDiskSpace,
+  apiGetStats,
+  apiListDownloads,
+  apiLoadSettings,
+  apiOpenFile,
+  apiOpenFolder,
+  apiPatchDownload,
+  apiPauseAll,
+  apiPauseDownload,
+  apiRedownload,
+  apiRemoveDownload,
+  apiResumeDownload,
+  apiSaveSettings,
+  apiStartDownload,
+  apiStartMediaDownload,
+  apiUpdateQueueOrder,
+  detectBackendMode,
+  subscribeEvents,
+  type BackendMode,
+} from "./utils/backend";
+import {
+  AlarmClock,
+  AlertTriangle,
+  ArrowDownCircle,
+  BarChart3,
+  CalendarClock,
+  CheckCheck,
+  CheckCircle2,
+  ChevronDown,
+  Clock,
+  FileText,
+  Film,
+  Folder,
+  Gamepad2,
+  Gauge,
+  Globe,
+  Image as ImageIcon,
+  Layers,
+  ListStart,
+  Lock,
+  Music,
+  Package,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
+  Pause,
+  Play,
+  Plus,
+  RotateCcw,
+  Search,
+  Settings,
+  Square,
+  Trash2,
+  X,
+  type LucideIcon,
+} from "lucide-react";
+import { AddDownloadModal } from "./components/AddDownloadModal";
+import { BrandLogo } from "./components/BrandLogo";
+import { Checkbox } from "./components/Checkbox";
+import {
+  ConfirmActionModal,
+  type ConfirmActionState,
+} from "./components/ConfirmActionModal";
+import {
+  ConfirmPopupModal,
+  type BridgeDownloadRequest,
+  type ConfirmStartOptions,
+} from "./components/ConfirmPopupModal";
+import { DownloadCompleteModal } from "./components/DownloadCompleteModal";
+import {
+  DownloadDetailsDrawer,
+  type PanelActivity,
+} from "./components/DownloadDetailsDrawer";
+import { FileContextMenu } from "./components/FileContextMenu";
+import { NotificationCenter } from "./components/NotificationCenter";
+import { QueueView } from "./components/QueueView";
+import { SettingsView, type SettingsSectionId } from "./components/SettingsView";
+import { SiteBlockedModal } from "./components/SiteBlockedModal";
+import { DEFAULT_SETTINGS, EMPTY_DISK_SPACE } from "./data/defaultSettings";
+import type {
+  ActiveView,
+  AppSettings,
+  DiskSpaceInfo,
+  DownloadCategory,
+  DownloadItem,
+  DownloadStatsReport,
+  NotificationKind,
+  QueuePriority,
+  SidebarFilter,
+  StartDownloadPayload,
+  ToastNotification,
+} from "./types/download";
+import {
+  CATEGORY_LABELS,
+  formatBytes,
+  formatCompleteHeading,
+  formatEta,
+  formatShortLocation,
+  formatSpeed,
+  getProgressPercent,
+  isPermissionBlockedError,
+} from "./utils/format";
+import {
+  requestOsNotificationPermission,
+  showOsNotification,
+} from "./utils/osNotify";
+
+const MONITOR_SAMPLES = 24;
+
+const CATEGORY_META: Array<{
+  key: DownloadCategory;
+  label: string;
+  icon: LucideIcon;
+}> = [
+  { key: "applications", label: "Applications", icon: Package },
+  { key: "videos", label: "Videos", icon: Film },
+  { key: "pictures", label: "Pictures", icon: ImageIcon },
+  { key: "music", label: "Music", icon: Music },
+  { key: "documents", label: "Documents", icon: FileText },
+  { key: "games", label: "Games", icon: Gamepad2 },
+  { key: "others", label: "Others", icon: Folder },
+];
+
+const getFileIcon = (category: DownloadCategory) => {
+  switch (category) {
+    case "applications":
+      return Package;
+    case "videos":
+      return Film;
+    case "pictures":
+      return ImageIcon;
+    case "music":
+      return Music;
+    case "documents":
+      return FileText;
+    case "games":
+      return Gamepad2;
+    default:
+      return Folder;
+  }
+};
+
+function formatDateLabel(raw: string): string {
+  if (!raw || raw === "Today" || raw === "Yesterday" || raw === "Just now") return raw;
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
+
+function nowTimeLabel(): string {
+  return new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+type SortKey = "safeFilename" | "totalBytes" | "status" | "updatedAt";
+
+export default function App() {
+  const [backendMode, setBackendMode] = useState<BackendMode>("none");
+  const isDesktop = backendMode !== "none";
+  const [downloads, setDownloads] = useState<DownloadItem[]>([]);
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const [diskSpace, setDiskSpace] = useState<DiskSpaceInfo>(EMPTY_DISK_SPACE);
+  const [platformLabel, setPlatformLabel] = useState("Connecting backend…");
+
+  const [activeView, setActiveView] = useState<ActiveView>("downloads");
+  const [sidebarFilter, setSidebarFilter] = useState<SidebarFilter>("all");
+  const [categoriesOpen, setCategoriesOpen] = useState(true);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [detailId, setDetailId] = useState<string | null>(null);
+  const [panelOpen, setPanelOpen] = useState(true);
+  const [panelActivity, setPanelActivity] = useState<PanelActivity | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    item: DownloadItem;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSectionId>("general");
+  const [stats, setStats] = useState<DownloadStatsReport | null>(null);
+  const [statsLoading, setStatsLoading] = useState(false);
+  const [confirmRequest, setConfirmRequest] = useState<BridgeDownloadRequest | null>(null);
+  const [confirmAction, setConfirmAction] = useState<ConfirmActionState | null>(null);
+  const [blockedNoticeItem, setBlockedNoticeItem] = useState<DownloadItem | null>(null);
+  const [completedModalItem, setCompletedModalItem] = useState<DownloadItem | null>(null);
+  const [modalInitialUrl, setModalInitialUrl] = useState("");
+  const [sortKey, setSortKey] = useState<SortKey>("updatedAt");
+  const [sortAsc, setSortAsc] = useState(false);
+  const [notifications, setNotifications] = useState<ToastNotification[]>([]);
+  const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
+  const backendModeRef = useRef<BackendMode>("none");
+  const [cpuSamples, setCpuSamples] = useState<number[]>(() =>
+    Array(MONITOR_SAMPLES).fill(0)
+  );
+  const [cpuPercent, setCpuPercent] = useState<number>(0);
+  const [cpuCoreCount, setCpuCoreCount] = useState<number | undefined>(undefined);
+  const [speedSamplesKbps, setSpeedSamplesKbps] = useState<number[]>(() =>
+    Array(MONITOR_SAMPLES).fill(0)
+  );
+  const [speedCurrentKbps, setSpeedCurrentKbps] = useState<number>(0);
+  const settingsLoadedRef = useRef(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const latestSpeedRef = useRef(0);
+  const activeCountRef = useRef(0);
+  const previewTickRef = useRef(0);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+
+  useEffect(() => {
+    backendModeRef.current = backendMode;
+  }, [backendMode]);
+
+  // Ask politely for OS notification permission on first user interaction
+  // so completion pop-ups can appear outside the app window on Windows.
+  useEffect(() => {
+    const askOnce = () => {
+      if (settingsRef.current.enableNotifications) {
+        void requestOsNotificationPermission();
+      }
+    };
+    window.addEventListener("pointerdown", askOnce, { once: true });
+    return () => window.removeEventListener("pointerdown", askOnce);
+  }, []);
+
+  const dismissNotification = (id: string) => {
+    setNotifications((prev) => prev.filter((n) => n.id !== id));
+  };
+
+  const notify = (
+    kind: NotificationKind,
+    title: string,
+    message?: string,
+    force = false
+  ) => {
+    const s = settingsRef.current;
+    if (!force) {
+      if (!s.enableNotifications) return;
+      if (kind === "started" && !s.notifyOnStart) return;
+      if (kind === "completed" && !s.notifyOnComplete) return;
+      if (kind === "paused" && !s.notifyOnPause) return;
+      if (kind === "failed" && !s.notifyOnFail) return;
+    }
+    const id = `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setNotifications((prev) => [...prev.slice(-3), { id, kind, title, message }]);
+    const durationMs = Math.min(8, Math.max(2, s.notificationDurationSec)) * 1000;
+    window.setTimeout(() => {
+      setNotifications((prev) => prev.filter((n) => n.id !== id));
+    }, durationMs);
+  };
+
+  const showToast = (msg: string) => notify("info", msg);
+
+  const openPanelWithActivity = (
+    action: PanelActivity["action"],
+    title: string,
+    description: string,
+    items: string[],
+    focusId?: string | null
+  ) => {
+    setPanelActivity({
+      action,
+      title,
+      description,
+      items,
+      timestamp: nowTimeLabel(),
+    });
+    if (focusId !== undefined) setDetailId(focusId);
+    setPanelOpen(true);
+  };
+
+  // Global keyboard shortcuts (Ctrl+B / Ctrl+K / Ctrl+N / Ctrl+,)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
+        e.preventDefault();
+        handleUpdateSettings({ sidebarOpen: !settings.sidebarOpen });
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        setModalInitialUrl("");
+        setAddModalOpen(true);
+      } else if ((e.ctrlKey || e.metaKey) && e.key === ",") {
+        e.preventDefault();
+        setSettingsOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [settings.sidebarOpen]);
+
+  // Connect to REAL backend: Tauri 2 Rust engine OR local real Node.js engine (127.0.0.1:49322)
+  useEffect(() => {
+    let disposed = false;
+    let unsub: (() => void) | null = null;
+    let retryTimer: number | null = null;
+
+    const connect = async () => {
+      const detected = await detectBackendMode();
+      if (disposed) return;
+
+      setBackendMode(detected.mode);
+      if (detected.mode === "none" || !detected.platform) {
+        setPlatformLabel("Engine offline · Run START-ZENTRA.bat");
+        setDownloads([]);
+        try {
+          const saved = window.localStorage.getItem("zentra_settings_v2");
+          if (saved) setSettings((prev) => ({ ...prev, ...JSON.parse(saved) }));
+        } catch {
+          // ignore
+        }
+        // Auto-retry every 3s so users never have to refresh manually!
+        retryTimer = window.setTimeout(connect, 3000);
+        return;
+      }
+
+      if (retryTimer) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+
+      const info = detected.platform;
+      const modeLabel = detected.mode === "tauri" ? "Desktop" : "Local Engine";
+      setPlatformLabel(`${modeLabel} · ${info.os}/${info.arch} · v${info.appVersion}`);
+
+      const savedJson = await apiLoadSettings(detected.mode).catch(() => null);
+      if (!disposed) {
+        if (savedJson) {
+          try {
+            const parsed = JSON.parse(savedJson) as Partial<AppSettings>;
+            setSettings((prev) => ({
+              ...prev,
+              ...parsed,
+              defaultFolder: parsed.defaultFolder || info.defaultDownloadDir || prev.defaultFolder,
+            }));
+          } catch {
+            // ignore
+          }
+        } else if (info.defaultDownloadDir) {
+          setSettings((prev) => ({ ...prev, defaultFolder: info.defaultDownloadDir }));
+        }
+        settingsLoadedRef.current = true;
+      }
+
+      const disk = await apiGetDiskSpace(detected.mode, info.defaultDownloadDir).catch(() => null);
+      if (!disposed && disk) setDiskSpace(disk);
+
+      const initialList = await apiListDownloads(detected.mode).catch(() => []);
+      if (!disposed) setDownloads(initialList);
+
+      unsub = await subscribeEvents(detected.mode, {
+        onProgress: (p) => {
+          setDownloads((prev) =>
+            prev.map((item) =>
+              item.id === p.id
+                ? {
+                    ...item,
+                    downloadedBytes: p.downloadedBytes,
+                    totalBytes: p.totalBytes ?? item.totalBytes,
+                    speedBytesPerSec: p.speedBytesPerSec,
+                    status: p.status,
+                    segments: p.segments ?? item.segments,
+                  }
+                : item
+            )
+          );
+        },
+        onUpdated: (rec) => {
+          setDownloads((prev) => {
+            const existing = prev.find((x) => x.id === rec.id);
+            if (existing && existing.status !== rec.status) {
+              if (rec.status === "completed") {
+                if (settingsRef.current.enableNotifications && settingsRef.current.notifyOnComplete) {
+                  // Show native Windows toast outside app when minimized or unfocused
+                  if (document.hidden || !document.hasFocus()) {
+                    showOsNotification(
+                      formatCompleteHeading(rec.category),
+                      rec.safeFilename,
+                      `zentra-done-${rec.id}`,
+                      () => setCompletedModalItem(rec)
+                    );
+                  }
+                  setCompletedModalItem(rec);
+                }
+                if (settingsRef.current.autoOpenFolderOnComplete) {
+                  apiOpenFolder(detected.mode, rec.destination).catch(() => {});
+                }
+              } else if (rec.status === "failed") {
+                if (isPermissionBlockedError(rec.errorCode, rec.errorMessage)) {
+                  setBlockedNoticeItem(rec);
+                } else {
+                  notify("failed", "Download failed", `${rec.safeFilename} · ${rec.errorCode ?? "Error"}`);
+                }
+              } else if (rec.status === "paused") {
+                notify("paused", "Download paused", rec.safeFilename);
+              }
+            }
+            if (!existing) return [rec, ...prev];
+            return prev.map((x) => (x.id === rec.id ? rec : x));
+          });
+        },
+        onBridgeRequest: (req) => {
+          if (settingsRef.current.askEveryTime === false) {
+            void handleConfirmBridgeStart(req, {
+              editedFilename: req.filename,
+              folder: settingsRef.current.defaultFolder,
+              category: req.category,
+              formatId: req.formatId || null,
+              totalBytes: req.estimatedBytes,
+            });
+          } else {
+            setConfirmRequest(req);
+          }
+        },
+      });
+    };
+
+    connect();
+
+    return () => {
+      disposed = true;
+      if (retryTimer) window.clearTimeout(retryTimer);
+      if (unsub) unsub();
+    };
+  }, []);
+
+  const handleUpdateSettings = (patch: Partial<AppSettings>) => {
+    setSettings((prev) => {
+      const next = { ...prev, ...patch };
+      if (backendMode !== "none" && settingsLoadedRef.current) {
+        apiSaveSettings(backendMode, next as unknown as Record<string, unknown>).catch((err) =>
+          notify("failed", "Could not save settings", String(err))
+        );
+      } else if (backendMode === "none") {
+        try {
+          window.localStorage.setItem("zentra_settings_v2", JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleResetSettings = () => {
+    setSettings(DEFAULT_SETTINGS);
+    if (backendMode !== "none" && settingsLoadedRef.current) {
+      apiSaveSettings(
+        backendMode,
+        DEFAULT_SETTINGS as unknown as Record<string, unknown>
+      ).catch(() => {});
+    } else if (backendMode === "none") {
+      try {
+        window.localStorage.setItem("zentra_settings_v2", JSON.stringify(DEFAULT_SETTINGS));
+      } catch {
+        // ignore
+      }
+    }
+    showToast("Settings reset to defaults");
+  };
+
+  const counts = useMemo(() => {
+    const byCat: Record<string, number> = {};
+    let active = 0;
+    let queue = 0;
+    let completed = 0;
+    let failed = 0;
+    let scheduled = 0;
+    let aggregateSpeed = 0;
+
+    for (const d of downloads) {
+      byCat[d.category] = (byCat[d.category] ?? 0) + 1;
+      if (d.status === "downloading") {
+        active += 1;
+        aggregateSpeed += d.speedBytesPerSec;
+      }
+      if (d.status === "queued") queue += 1;
+      if (d.status === "completed") completed += 1;
+      if (d.status === "failed") failed += 1;
+      if (d.status === "scheduled") scheduled += 1;
+    }
+
+    return {
+      all: downloads.length,
+      active,
+      queue,
+      completed,
+      failed,
+      scheduled,
+      byCat,
+      aggregateSpeed,
+    };
+  }, [downloads]);
+
+  useEffect(() => {
+    latestSpeedRef.current = counts.aggregateSpeed / 1024;
+    activeCountRef.current = counts.active;
+  }, [counts.aggregateSpeed, counts.active]);
+
+  // Live 1s monitor sampling: real backend stats when connected, honest 0 when offline.
+  useEffect(() => {
+    const timer = window.setInterval(async () => {
+      previewTickRef.current += 1;
+
+      if (backendMode !== "none") {
+        const speedKbps = latestSpeedRef.current;
+        setSpeedCurrentKbps(speedKbps);
+        setSpeedSamplesKbps((prev) => [...prev.slice(1 - MONITOR_SAMPLES), speedKbps]);
+        const info = await apiGetCpuUsage(backendMode).catch(() => null);
+        if (info) {
+          const clamped = Math.max(0, Math.min(100, info.usagePercent));
+          setCpuPercent(clamped);
+          setCpuCoreCount(info.coreCount);
+          setCpuSamples((prev) => [...prev.slice(1 - MONITOR_SAMPLES), clamped]);
+        }
+        return;
+      }
+
+      // Honest offline state: never invent fake KB/s speeds!
+      setCpuPercent(0);
+      setSpeedCurrentKbps(0);
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [backendMode]);
+
+  const filteredDownloads = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = downloads.filter((d) => {
+      if (sidebarFilter === "active" && d.status !== "downloading") return false;
+      if (sidebarFilter === "queue" && d.status !== "queued") return false;
+      if (sidebarFilter === "completed" && d.status !== "completed") return false;
+      if (sidebarFilter === "failed" && d.status !== "failed") return false;
+      if (sidebarFilter === "scheduled" && d.status !== "scheduled") return false;
+      if (sidebarFilter.startsWith("cat:")) {
+        const cat = sidebarFilter.slice(4);
+        if (d.category !== cat) return false;
+      }
+      if (!q) return true;
+      return (
+        d.safeFilename.toLowerCase().includes(q) ||
+        d.host.toLowerCase().includes(q) ||
+        d.status.toLowerCase().includes(q) ||
+        CATEGORY_LABELS[d.category].toLowerCase().includes(q)
+      );
+    });
+
+    return [...list].sort((a, b) => {
+      let cmp = 0;
+      if (sortKey === "safeFilename") cmp = a.safeFilename.localeCompare(b.safeFilename);
+      else if (sortKey === "totalBytes") cmp = (a.totalBytes ?? 0) - (b.totalBytes ?? 0);
+      else if (sortKey === "status") cmp = a.status.localeCompare(b.status);
+      else cmp = a.updatedAt.localeCompare(b.updatedAt);
+      return sortAsc ? cmp : -cmp;
+    });
+  }, [downloads, sidebarFilter, searchQuery, sortKey, sortAsc]);
+
+  const selectedItem = useMemo(
+    () => downloads.find((d) => d.id === detailId) ?? null,
+    [downloads, detailId]
+  );
+
+  const allVisibleSelected =
+    filteredDownloads.length > 0 &&
+    filteredDownloads.every((d) => selectedIds.has(d.id));
+
+  const toggleSelectAll = () => {
+    if (allVisibleSelected) setSelectedIds(new Set());
+    else setSelectedIds(new Set(filteredDownloads.map((d) => d.id)));
+  };
+
+  const toggleRowSelect = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleConfirmBridgeStart = async (
+    req: BridgeDownloadRequest,
+    options: ConfirmStartOptions
+  ) => {
+    const mode = backendModeRef.current;
+    const smartSort = settingsRef.current.autoCategorizeSubfolders;
+    const paused = Boolean(options.startPaused);
+    if (mode !== "none") {
+      try {
+        const record = req.isMedia
+          ? await apiStartMediaDownload(mode, {
+              url: req.url,
+              filename: options.editedFilename,
+              folder: options.folder,
+              category: options.category,
+              smartSort,
+              startPaused: paused,
+              formatId: options.formatId ?? (req.formatId || null),
+              audioFormat: options.audioFormat ?? null,
+              clipStart: options.clipStart ?? null,
+              clipEnd: options.clipEnd ?? null,
+              openWhenFinished: Boolean(options.openWhenFinished),
+              totalBytes: options.totalBytes ?? req.estimatedBytes,
+            })
+          : await apiStartDownload(mode, {
+              url: req.url,
+              filename: options.editedFilename,
+              folder: options.folder,
+              category: options.category,
+              startPaused: paused,
+              smartSort,
+              totalBytes: options.totalBytes ?? req.estimatedBytes,
+              acceptsRanges: true,
+              etag: null,
+              lastModified: null,
+              contentType: null,
+            });
+
+        setDownloads((prev) => [record, ...prev.filter((x) => x.id !== record.id)]);
+        openPanelWithActivity(
+          paused ? "paused" : "resumed",
+          paused ? "Saved as paused" : "Download started",
+          `${req.qualityLabel} · ${formatShortLocation(record.category, smartSort)}`,
+          [record.safeFilename],
+          record.id
+        );
+        notify(
+          paused ? "paused" : "started",
+          paused ? "Saved as paused" : "Download started",
+          record.safeFilename
+        );
+      } catch (err) {
+        notify("failed", "Could not start download", String(err));
+      }
+      return;
+    }
+
+    notify(
+      "failed",
+      "Engine offline",
+      `Run START-ZENTRA.bat first to download ${options.editedFilename}.`
+    );
+  };
+
+  const handleConfirmAdd = async (payload: StartDownloadPayload, _host: string) => {
+    if (backendMode !== "none") {
+      try {
+        const record = await apiStartDownload(backendMode, payload);
+        setDownloads((prev) => [record, ...prev.filter((x) => x.id !== record.id)]);
+        const isSched = record.status === "scheduled" && Boolean(record.scheduledAt);
+        openPanelWithActivity(
+          payload.startPaused ? "paused" : isSched ? "info" : "resumed",
+          payload.startPaused
+            ? "Added as paused"
+            : isSched
+              ? "Download scheduled"
+              : "Download started",
+          isSched
+            ? `Will start automatically on ${new Date(record.scheduledAt!).toLocaleString()}`
+            : `Saving to ${formatShortLocation(record.category, payload.smartSort)}`,
+          [record.safeFilename],
+          record.id
+        );
+        notify(
+          payload.startPaused ? "paused" : isSched ? "info" : "started",
+          payload.startPaused
+            ? "Saved as paused"
+            : isSched
+              ? "Scheduled for later"
+              : "Download started",
+          record.safeFilename
+        );
+      } catch (err) {
+        showToast(`Failed to start download: ${String(err)}`);
+      }
+      return;
+    }
+
+    notify(
+      "failed",
+      "Engine offline",
+      "Run START-ZENTRA.bat first so Zentra can start real downloads."
+    );
+  };
+
+  const pauseIds = async (ids: string[]) => {
+    if (ids.length === 0) {
+      openPanelWithActivity(
+        "info",
+        "No download selected",
+        "Select one or more rows using the checkboxes to pause them.",
+        []
+      );
+      return;
+    }
+    const names = downloads
+      .filter((d) => ids.includes(d.id))
+      .map((d) => d.safeFilename);
+    if (backendMode !== "none") {
+      for (const id of ids) {
+        await apiPauseDownload(backendMode, id).catch((err) =>
+          showToast(`Pause error: ${String(err)}`)
+        );
+      }
+    } else {
+      const set = new Set(ids);
+      setDownloads((prev) =>
+        prev.map((item) =>
+          set.has(item.id) && item.status !== "completed"
+            ? { ...item, status: "paused", speedBytesPerSec: 0, updatedAt: "Just now" }
+            : item
+        )
+      );
+    }
+    openPanelWithActivity(
+      "paused",
+      ids.length === 1 ? "Download paused" : `Paused ${ids.length} downloads`,
+      "Partial state is preserved safely for resuming.",
+      names,
+      ids.length === 1 ? ids[0] : null
+    );
+    notify(
+      "paused",
+      ids.length === 1 ? "Download paused" : `Paused ${ids.length} downloads`,
+      names[0]
+    );
+  };
+
+  const resumeIds = async (ids: string[]) => {
+    if (ids.length === 0) {
+      openPanelWithActivity(
+        "info",
+        "No download selected",
+        "Select one or more paused or queued rows to resume them.",
+        []
+      );
+      return;
+    }
+    const names = downloads
+      .filter((d) => ids.includes(d.id))
+      .map((d) => d.safeFilename);
+    if (backendMode !== "none") {
+      for (const id of ids) {
+        await apiResumeDownload(backendMode, id).catch((err) =>
+          showToast(`Resume error: ${String(err)}`)
+        );
+      }
+    } else {
+      const set = new Set(ids);
+      setDownloads((prev) =>
+        prev.map((item) =>
+          set.has(item.id) && item.status !== "completed"
+            ? {
+                ...item,
+                status: "downloading",
+                speedBytesPerSec: item.speedBytesPerSec || 48 * 1024,
+                updatedAt: "Just now",
+              }
+            : item
+        )
+      );
+    }
+    openPanelWithActivity(
+      "resumed",
+      ids.length === 1 ? "Download resumed" : `Resumed ${ids.length} downloads`,
+      "Resuming transfer with range and validator checks.",
+      names,
+      ids.length === 1 ? ids[0] : null
+    );
+    notify(
+      "started",
+      ids.length === 1 ? "Download resumed" : `Resumed ${ids.length} downloads`,
+      names[0]
+    );
+  };
+
+  const handleStartAll = async () => {
+    const resumableIds = downloads
+      .filter((d) => d.status === "paused" || d.status === "queued" || d.status === "failed")
+      .map((d) => d.id);
+    if (resumableIds.length === 0) {
+      openPanelWithActivity(
+        "info",
+        "Nothing to resume",
+        "All downloads are already running or completed.",
+        [],
+        null
+      );
+      return;
+    }
+    await resumeIds(resumableIds);
+  };
+
+  const handleStopAll = async () => {
+    const activeItems = downloads.filter((d) => d.status === "downloading");
+    const activeNames = activeItems.map((d) => d.safeFilename);
+    if (activeItems.length === 0) {
+      openPanelWithActivity(
+        "stopped-all",
+        "Nothing running",
+        "There are currently no active downloads to pause.",
+        [],
+        null
+      );
+      return;
+    }
+
+    if (backendMode !== "none") {
+      try {
+        await apiPauseAll(backendMode);
+      } catch (err) {
+        showToast(`Stop all error: ${String(err)}`);
+      }
+    } else {
+      const set = new Set(activeItems.map((d) => d.id));
+      setDownloads((prev) =>
+        prev.map((item) =>
+          set.has(item.id)
+            ? { ...item, status: "paused", speedBytesPerSec: 0, updatedAt: "Just now" }
+            : item
+        )
+      );
+    }
+
+    openPanelWithActivity(
+      "stopped-all",
+      `Stopped ${activeItems.length} active download(s)`,
+      "All active transfers were paused safely and kept in your list.",
+      activeNames,
+      null
+    );
+  };
+
+  const executeRemoveIds = async (ids: string[], deleteFiles = false) => {
+    const removedNames = downloads
+      .filter((d) => ids.includes(d.id))
+      .map((d) => d.safeFilename);
+    if (backendMode !== "none") {
+      for (const id of ids) {
+        await apiRemoveDownload(backendMode, id, deleteFiles).catch((err) =>
+          showToast(`Remove error: ${String(err)}`)
+        );
+      }
+    }
+    const set = new Set(ids);
+    setDownloads((prev) => prev.filter((d) => !set.has(d.id)));
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) next.delete(id);
+      return next;
+    });
+    const nextFocus = detailId && set.has(detailId) ? null : detailId;
+    openPanelWithActivity(
+      "removed",
+      deleteFiles
+        ? `Deleted ${ids.length} item(s) + files`
+        : `Removed ${ids.length} item(s)`,
+      deleteFiles
+        ? "History entries and files on disk were removed."
+        : "History records were deleted. Completed files remain untouched on disk.",
+      removedNames,
+      nextFocus
+    );
+  };
+
+  const handleRemoveIds = (ids: string[], deleteFiles = false) => {
+    if (ids.length === 0) {
+      openPanelWithActivity(
+        "info",
+        "Nothing selected",
+        "Check one or more items first to remove them from history.",
+        []
+      );
+      return;
+    }
+    const targetNames = downloads
+      .filter((d) => ids.includes(d.id))
+      .map((d) => d.safeFilename);
+
+    if (deleteFiles) {
+      setConfirmAction({
+        title:
+          ids.length === 1
+            ? "Delete file permanently?"
+            : `Delete ${ids.length} files permanently?`,
+        description:
+          "This removes the download entry and permanently deletes the file(s) from disk. This action cannot be undone.",
+        confirmLabel: ids.length === 1 ? "Delete file" : "Delete all",
+        tone: "danger",
+        items: targetNames,
+        onConfirm: () => executeRemoveIds(ids, true),
+      });
+      return;
+    }
+
+    if (settings.confirmBeforeDelete) {
+      setConfirmAction({
+        title:
+          ids.length === 1
+            ? "Remove from list?"
+            : `Remove ${ids.length} items from list?`,
+        description:
+          "Only the history entry will be removed. Completed files stay safe on disk.",
+        confirmLabel: "Remove",
+        tone: "warning",
+        items: targetNames,
+        onConfirm: () => executeRemoveIds(ids, false),
+      });
+      return;
+    }
+
+    void executeRemoveIds(ids, false);
+  };
+
+  const handleOpenFile = async (item: DownloadItem) => {
+    if (backendMode === "none") {
+      showToast("Run START-ZENTRA.bat to open files on disk.");
+      return;
+    }
+    try {
+      await apiOpenFile(backendMode, item.destination);
+    } catch (err) {
+      notify("failed", "Could not open file", String(err));
+    }
+  };
+
+  const handleRedownload = async (id: string) => {
+    if (backendMode === "none") {
+      showToast("Run START-ZENTRA.bat to download again.");
+      return;
+    }
+    try {
+      await apiRedownload(backendMode, id);
+      notify("started", "Re-downloading", downloads.find((d) => d.id === id)?.safeFilename);
+    } catch (err) {
+      notify("failed", "Re-download failed", String(err));
+    }
+  };
+
+  const handleCopyLink = async (url: string) => {
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast("Link copied to clipboard");
+    } catch {
+      showToast("Could not copy link");
+    }
+  };
+
+  const handleClearCompleted = async () => {
+    const completedIds = downloads
+      .filter((d) => d.status === "completed")
+      .map((d) => d.id);
+    if (completedIds.length === 0) {
+      showToast("No completed entries to clear");
+      return;
+    }
+    await handleRemoveIds(completedIds);
+  };
+
+  const handleExportDiagnostics = () => {
+    const report = {
+      app: "Zentra",
+      version: "0.2.0",
+      mode: isDesktop ? "live" : "offline",
+      exportedAt: new Date().toISOString(),
+      counts: {
+        total: counts.all,
+        active: counts.active,
+        queued: counts.queue,
+        completed: counts.completed,
+        failed: counts.failed,
+        scheduled: counts.scheduled,
+      },
+      settings: {
+        maxConcurrentDownloads: settings.maxConcurrentDownloads,
+        connectionsPerDownload: settings.connectionsPerDownload,
+        globalSpeedLimitKbps: settings.globalSpeedLimitKbps,
+        conflictBehavior: settings.conflictBehavior,
+        rowDensity: settings.rowDensity,
+        sidebarWidget: settings.sidebarWidget,
+        reduceMotion: settings.reduceMotion,
+      },
+    };
+
+    const blob = new Blob([JSON.stringify(report, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "zentra-diagnostics.json";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    showToast("Exported redacted diagnostics JSON");
+  };
+
+  const handleOpenFolder = async (path: string) => {
+    if (backendMode === "none") return;
+    try {
+      await apiOpenFolder(backendMode, path);
+    } catch (err) {
+      showToast(`Could not open folder: ${String(err)}`);
+    }
+  };
+
+  const refreshStats = async () => {
+    if (backendMode !== "local-server") return;
+    setStatsLoading(true);
+    try {
+      const report = await apiGetStats(backendMode);
+      if (report) setStats(report);
+    } finally {
+      setStatsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (settingsOpen && backendMode === "local-server") {
+      void refreshStats();
+    }
+  }, [settingsOpen, backendMode]);
+
+  const handleRequestResetStats = () => {
+    setConfirmAction({
+      title: "Reset download statistics?",
+      description:
+        "This clears your saved history totals and charts. Downloaded files on disk are not deleted.",
+      confirmLabel: "Reset stats",
+      tone: "warning",
+      onConfirm: async () => {
+        const updated = await apiClearStats(backendMode);
+        if (updated) setStats(updated);
+        notify("info", "Statistics reset");
+      },
+    });
+  };
+
+  const openSettings = (section: SettingsSectionId = "general") => {
+    setSettingsSection(section);
+    setSettingsOpen(true);
+  };
+
+  const handleOpenAddModal = (prefill = "") => {
+    setModalInitialUrl(prefill);
+    setAddModalOpen(true);
+  };
+
+  const handleSort = (key: SortKey) => {
+    if (sortKey === key) setSortAsc((prev) => !prev);
+    else {
+      setSortKey(key);
+      setSortAsc(true);
+    }
+  };
+
+  const handleQueueMove = (id: string, direction: "up" | "down") => {
+    setDownloads((prev) => {
+      const ordered = [...prev].sort(
+        (a, b) => (a.queuePosition ?? 999) - (b.queuePosition ?? 999)
+      );
+      const idx = ordered.findIndex((x) => x.id === id);
+      if (idx === -1) return prev;
+      const swapWith = direction === "up" ? idx - 1 : idx + 1;
+      if (swapWith < 0 || swapWith >= ordered.length) return prev;
+      const tmp = ordered[idx];
+      ordered[idx] = ordered[swapWith];
+      ordered[swapWith] = tmp;
+      const updated = ordered.map((item, i) => ({ ...item, queuePosition: i + 1 }));
+      if (backendMode !== "none") {
+        apiUpdateQueueOrder(backendMode, updated.map((u) => u.id)).catch(() => {});
+      }
+      return updated;
+    });
+  };
+
+  const handlePriorityChange = (id: string, priority: QueuePriority) => {
+    setDownloads((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, priority } : item))
+    );
+    if (backendMode !== "none") {
+      apiPatchDownload(backendMode, id, { priority }).catch(() => {});
+    }
+  };
+
+  const handleCategoryChange = (id: string, category: DownloadCategory) => {
+    setDownloads((prev) =>
+      prev.map((item) => (item.id === id ? { ...item, category } : item))
+    );
+    if (backendMode !== "none") {
+      apiPatchDownload(backendMode, id, { category }).catch(() => {});
+    }
+  };
+
+  const selectSidebarFilter = (filter: SidebarFilter) => {
+    setSidebarFilter(filter);
+    setActiveView("downloads");
+  };
+
+  const expanded = settings.sidebarOpen;
+
+  const navBtnClass = (active: boolean) =>
+    `flex h-9 items-center rounded-xl transition-colors ${
+      expanded ? "w-full justify-between px-2.5 text-[13px]" : "mx-auto w-10 justify-center"
+    } ${
+      active
+        ? "bg-raised text-ink shadow-active"
+        : "text-ink-2 hover:bg-raised/60 hover:text-ink"
+    }`;
+
+  const toolbarTargets =
+    selectedIds.size > 0 ? Array.from(selectedIds) : detailId ? [detailId] : [];
+  const resumableTargets = toolbarTargets.filter((id) => {
+    const it = downloads.find((d) => d.id === id);
+    return it && it.status !== "completed" && it.status !== "downloading";
+  });
+  const pausableTargets = toolbarTargets.filter((id) => {
+    const it = downloads.find((d) => d.id === id);
+    return it && it.status === "downloading";
+  });
+  const hasAnyResumable = downloads.some(
+    (d) => d.status === "paused" || d.status === "queued" || d.status === "failed"
+  );
+  const rowHeightClass = settings.rowDensity === "compact" ? "h-11" : "h-14";
+
+  const PRIMARY_NAV: Array<{
+    filter: SidebarFilter;
+    label: string;
+    icon: LucideIcon;
+    count: number;
+    countTone?: string;
+  }> = [
+    { filter: "all", label: "All Downloads", icon: ArrowDownCircle, count: counts.all },
+    {
+      filter: "active",
+      label: "Active",
+      icon: Play,
+      count: counts.active,
+      countTone: "text-accent-ink",
+    },
+    { filter: "queue", label: "Queue", icon: Layers, count: counts.queue },
+    { filter: "completed", label: "Complete", icon: CheckCircle2, count: counts.completed },
+    {
+      filter: "failed",
+      label: "Failed",
+      icon: AlertTriangle,
+      count: counts.failed,
+      countTone: "text-semantic-danger",
+    },
+    { filter: "scheduled", label: "Schedules", icon: CalendarClock, count: counts.scheduled },
+  ];
+
+  return (
+    <div
+      className={`flex h-screen w-screen gap-2.5 overflow-hidden bg-canvas p-2.5 text-ink transition-colors duration-200 ${
+        settings.reduceMotion ? "reduce-motion" : ""
+      }`}
+    >
+      {/* 1. LEFT SIDEBAR — Independent floating rounded card (icon-only when collapsed, never hidden!) */}
+      <aside
+        aria-label="Sidebar navigation"
+        className={`flex h-full shrink-0 flex-col justify-between overflow-hidden rounded-2xl border border-line bg-sidebar shadow-panel transition-[width,background-color,border-color] duration-[260ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          expanded ? "w-[238px]" : "w-[64px]"
+        }`}
+      >
+        {/* Top brand + toggle */}
+        <div
+          className={`flex h-14 shrink-0 items-center border-b border-line ${
+            expanded ? "justify-between px-3.5" : "justify-center px-2"
+          }`}
+        >
+          <div className="flex items-center gap-2.5 overflow-hidden">
+            <BrandLogo size={28} />
+            {expanded && (
+              <div className="min-w-0 leading-tight">
+                <div className="truncate text-[15px] font-medium tracking-[-0.01em] text-ink">
+                  Zentra
+                </div>
+                <div className="truncate font-mono text-[10px] text-ink-3">
+                  {isDesktop
+                    ? backendMode === "tauri"
+                      ? "Desktop live"
+                      : "Local engine"
+                    : "Engine offline"}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {expanded && (
+            <button
+              type="button"
+              onClick={() => handleUpdateSettings({ sidebarOpen: false })}
+              title="Compact icon sidebar (Ctrl+B)"
+              aria-label="Compact icon sidebar"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-ink-3 transition-colors hover:bg-raised hover:text-ink"
+            >
+              <PanelLeftClose className="h-4 w-4" strokeWidth={1.5} />
+            </button>
+          )}
+        </div>
+
+        {/* Navigation links (always visible icons!) */}
+        <div className="min-h-0 flex-1 overflow-y-auto px-2.5 py-3">
+          {!expanded && (
+            <button
+              type="button"
+              onClick={() => handleUpdateSettings({ sidebarOpen: true })}
+              title="Expand sidebar (Ctrl+B)"
+              aria-label="Expand sidebar"
+              className="mx-auto mb-2.5 flex h-9 w-10 items-center justify-center rounded-xl text-accent-ink transition-colors hover:bg-raised"
+            >
+              <PanelLeftOpen className="h-4 w-4" strokeWidth={1.5} />
+            </button>
+          )}
+
+          <div className="space-y-1">
+            {PRIMARY_NAV.map(({ filter, label, icon: Icon, count, countTone }) => {
+              const isActive = activeView === "downloads" && sidebarFilter === filter;
+              return (
+                <button
+                  key={filter}
+                  type="button"
+                  title={label}
+                  onClick={() => selectSidebarFilter(filter)}
+                  className={navBtnClass(isActive)}
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Icon
+                      className={`h-[17px] w-[17px] shrink-0 ${
+                        isActive ? "text-accent" : "text-ink-3"
+                      }`}
+                      strokeWidth={1.6}
+                    />
+                    {expanded && <span className="truncate">{label}</span>}
+                  </span>
+                  {expanded && (
+                    <span
+                      className={`font-mono text-xs tabular-nums ${countTone ?? "text-ink-3"}`}
+                    >
+                      {count}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Categories section (shown cleanly in expanded mode) */}
+          {expanded && (
+            <div className="mt-5">
+              <button
+                type="button"
+                onClick={() => setCategoriesOpen((o) => !o)}
+                className="mb-1 flex w-full items-center justify-between px-2.5 py-1 text-xs text-ink-3 transition-colors hover:text-ink-2"
+              >
+                <span>Categories</span>
+                <ChevronDown
+                  className={`h-3.5 w-3.5 transition-transform duration-200 ${
+                    categoriesOpen ? "rotate-0" : "-rotate-90"
+                  }`}
+                  strokeWidth={1.5}
+                />
+              </button>
+
+              <div className="accordion-content" data-open={categoriesOpen}>
+                <div className="accordion-inner">
+                  <div className="space-y-0.5">
+                    {CATEGORY_META.map(({ key, label, icon: Icon }) => {
+                      const isActive =
+                        activeView === "downloads" && sidebarFilter === `cat:${key}`;
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => selectSidebarFilter(`cat:${key}`)}
+                          className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-left text-[12.5px] transition-colors ${
+                            isActive
+                              ? "bg-raised text-ink"
+                              : "text-ink-2 hover:bg-raised/50 hover:text-ink"
+                          }`}
+                        >
+                          <span className="flex items-center gap-2.5">
+                            <Icon className="h-3.5 w-3.5 shrink-0 text-ink-3" strokeWidth={1.5} />
+                            <span>{label}</span>
+                          </span>
+                          <span className="font-mono text-[11px] tabular-nums text-ink-3">
+                            {counts.byCat[key] ?? 0}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Bottom pinned Settings button (clean — speed bar removed!) */}
+        <div className="shrink-0 border-t border-line p-2.5">
+          <button
+            type="button"
+            title="Settings (Ctrl+,)"
+            onClick={() => setSettingsOpen(true)}
+            className={navBtnClass(settingsOpen)}
+          >
+            <span className="flex items-center gap-2.5">
+              <Settings
+                className={`h-[17px] w-[17px] shrink-0 ${
+                  settingsOpen ? "text-accent" : "text-ink-3"
+                }`}
+                strokeWidth={1.6}
+              />
+              {expanded && <span>Settings</span>}
+            </span>
+          </button>
+        </div>
+      </aside>
+
+      {/* 2. CENTER COLUMN — Independent Top Bar card + Independent Main Content card */}
+      <div className="flex min-w-0 flex-1 flex-col gap-2.5 overflow-hidden">
+        {/* Unified top action bar card (IDM-style single row) */}
+        <header className="anim-shell flex h-14 shrink-0 items-center justify-between gap-2 overflow-x-auto rounded-2xl border border-line bg-sidebar px-3 shadow-bar transition-colors duration-200">
+          <div className="flex shrink-0 items-center gap-1">
+            {/* Primary + Add URL button */}
+            <button
+              type="button"
+              onClick={() => handleOpenAddModal()}
+              title="Add URL (Ctrl+N)"
+              className="zf-press mr-1.5 flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-accent px-3.5 text-[13px] font-medium text-accent-fg hover:bg-accent-hover"
+            >
+              <Plus className="h-4 w-4" strokeWidth={2.25} />
+              <span className="whitespace-nowrap">Add URL</span>
+            </button>
+
+            {/* Playback controls — uniform h-9 baseline (Astryx layout rule) */}
+            <button
+              type="button"
+              onClick={() => resumeIds(resumableTargets)}
+              disabled={resumableTargets.length === 0}
+              title="Resume selected"
+              aria-label="Resume selected"
+              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
+            >
+              <Play className="h-4 w-4" strokeWidth={1.6} />
+            </button>
+            <button
+              type="button"
+              onClick={() => pauseIds(pausableTargets)}
+              disabled={pausableTargets.length === 0}
+              title="Pause selected"
+              aria-label="Pause selected"
+              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
+            >
+              <Pause className="h-4 w-4" strokeWidth={1.6} />
+            </button>
+            <button
+              type="button"
+              onClick={handleStartAll}
+              disabled={!hasAnyResumable}
+              title="Start / resume all"
+              aria-label="Start all downloads"
+              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
+            >
+              <ListStart className="h-4 w-4" strokeWidth={1.6} />
+            </button>
+            <button
+              type="button"
+              onClick={handleStopAll}
+              disabled={counts.active === 0}
+              title="Stop all active"
+              aria-label="Stop all active downloads"
+              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
+            >
+              <Square className="h-3.5 w-3.5" strokeWidth={1.7} />
+            </button>
+
+            <div className="mx-1.5 h-5 w-px bg-line" />
+
+            {/* Delete & clean */}
+            <button
+              type="button"
+              onClick={() => handleRemoveIds(toolbarTargets)}
+              disabled={toolbarTargets.length === 0}
+              title="Remove selected"
+              aria-label="Remove selected"
+              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-semantic-danger disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-ink-2"
+            >
+              <Trash2 className="h-4 w-4" strokeWidth={1.6} />
+            </button>
+            <button
+              type="button"
+              onClick={handleClearCompleted}
+              disabled={counts.completed === 0}
+              title="Clear completed history"
+              aria-label="Clear completed history"
+              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent"
+            >
+              <CheckCheck className="h-4 w-4" strokeWidth={1.6} />
+            </button>
+
+            <div className="mx-1.5 h-5 w-px bg-line" />
+
+            {/* Queues & scheduler */}
+            <button
+              type="button"
+              onClick={() => setActiveView("queue")}
+              title="Queue manager"
+              aria-label="Queue manager"
+              className={`zf-press flex h-9 w-9 items-center justify-center rounded-lg ${
+                activeView === "queue"
+                  ? "bg-accent-muted text-accent-ink"
+                  : "text-ink-2 hover:bg-raised hover:text-ink"
+              }`}
+            >
+              <Layers className="h-4 w-4" strokeWidth={1.6} />
+            </button>
+            <button
+              type="button"
+              onClick={() => selectSidebarFilter("scheduled")}
+              title="Scheduled downloads"
+              aria-label="Scheduled downloads"
+              className={`zf-press flex h-9 w-9 items-center justify-center rounded-lg ${
+                activeView === "downloads" && sidebarFilter === "scheduled"
+                  ? "bg-accent-muted text-accent-ink"
+                  : "text-ink-2 hover:bg-raised hover:text-ink"
+              }`}
+            >
+              <AlarmClock className="h-4 w-4" strokeWidth={1.6} />
+            </button>
+
+            <div className="mx-1.5 h-5 w-px bg-line" />
+
+            {/* Quick tools */}
+            <button
+              type="button"
+              onClick={() => openSettings("browser")}
+              title="Browser extension & capture"
+              aria-label="Browser extension"
+              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink"
+            >
+              <Globe className="h-4 w-4" strokeWidth={1.6} />
+            </button>
+            <button
+              type="button"
+              onClick={() => openSettings("network")}
+              title="Speed limit & connections"
+              aria-label="Speed limit and connections"
+              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink"
+            >
+              <Gauge className="h-4 w-4" strokeWidth={1.6} />
+            </button>
+            <button
+              type="button"
+              onClick={() => openSettings("statistics")}
+              title="Download statistics"
+              aria-label="Download statistics"
+              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink"
+            >
+              <BarChart3 className="h-4 w-4" strokeWidth={1.6} />
+            </button>
+            <button
+              type="button"
+              onClick={() => openSettings("general")}
+              title="Settings (Ctrl+,)"
+              aria-label="Settings"
+              className="zf-press flex h-9 w-9 items-center justify-center rounded-lg text-ink-2 hover:bg-raised hover:text-ink"
+            >
+              <Settings className="h-4 w-4" strokeWidth={1.6} />
+            </button>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-2">
+            <div className="relative flex w-36 items-center sm:w-48 lg:w-64">
+              <Search
+                className="pointer-events-none absolute left-3 h-4 w-4 text-ink-3"
+                strokeWidth={1.5}
+              />
+              <input
+                ref={searchInputRef}
+                type="text"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape" && searchQuery) {
+                    e.stopPropagation();
+                    setSearchQuery("");
+                  }
+                }}
+                placeholder="Search downloads"
+                aria-label="Search downloads and queue"
+                className="h-9 w-full rounded-xl border border-line-strong bg-card pl-9 pr-9 text-[13px] text-ink placeholder-ink-3 transition-colors focus:border-accent focus:outline-none md:pr-14"
+              />
+              <div className="absolute right-2 flex items-center gap-1">
+                {searchQuery ? (
+                  <>
+                    <span className="rounded bg-raised px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-ink-2">
+                      {filteredDownloads.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery("");
+                        searchInputRef.current?.focus();
+                      }}
+                      aria-label="Clear search"
+                      className="rounded p-0.5 text-ink-3 transition-colors hover:bg-raised hover:text-ink"
+                    >
+                      <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    </button>
+                  </>
+                ) : (
+                  <kbd className="hidden rounded border border-line-strong bg-base px-1.5 py-0.5 font-mono text-[10px] text-ink-3 md:inline">
+                    Ctrl K
+                  </kbd>
+                )}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setPanelOpen((prev) => !prev)}
+              title={panelOpen ? "Close right panel" : "Open right panel"}
+              aria-label={panelOpen ? "Close right panel" : "Open right panel"}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-line-strong bg-card text-ink-3 transition-colors hover:bg-raised hover:text-ink"
+            >
+              {panelOpen ? (
+                <PanelRightClose className="h-4 w-4 text-accent-ink" strokeWidth={1.5} />
+              ) : (
+                <PanelRightOpen className="h-4 w-4" strokeWidth={1.5} />
+              )}
+            </button>
+          </div>
+        </header>
+
+        {/* Main content card */}
+        <main className="anim-shell flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-line bg-base shadow-panel transition-colors duration-200">
+
+          {activeView === "queue" ? (
+            <QueueView
+              key="queue"
+              items={downloads}
+              searchQuery={searchQuery}
+              settings={settings}
+              onMove={handleQueueMove}
+              onPriorityChange={handlePriorityChange}
+              onUpdateSettings={handleUpdateSettings}
+              onResume={(id) => resumeIds([id])}
+              onPause={(id) => pauseIds([id])}
+            />
+          ) : (
+            <div key={`downloads-${sidebarFilter}`} className="anim-view min-h-0 flex-1 overflow-auto">
+              <table className="w-full min-w-[660px] border-collapse text-left text-[13px]">
+                <thead className="sticky top-0 z-10 border-b border-line bg-base/95 text-xs font-normal text-ink-3 backdrop-blur-sm">
+                  <tr>
+                    <th className="w-11 px-4 py-2.5">
+                      <Checkbox
+                        checked={allVisibleSelected}
+                        onChange={toggleSelectAll}
+                        ariaLabel="Select all visible downloads"
+                      />
+                    </th>
+                    <th className="px-2 py-3">
+                      <button
+                        type="button"
+                        onClick={() => handleSort("safeFilename")}
+                        className="transition-colors hover:text-ink"
+                      >
+                        Name {sortKey === "safeFilename" ? (sortAsc ? "↑" : "↓") : ""}
+                      </button>
+                    </th>
+                    <th className="w-28 px-2 py-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => handleSort("totalBytes")}
+                        className="transition-colors hover:text-ink"
+                      >
+                        Size {sortKey === "totalBytes" ? (sortAsc ? "↑" : "↓") : ""}
+                      </button>
+                    </th>
+                    <th className="w-48 px-4 py-3">
+                      <button
+                        type="button"
+                        onClick={() => handleSort("status")}
+                        className="transition-colors hover:text-ink"
+                      >
+                        Status {sortKey === "status" ? (sortAsc ? "↑" : "↓") : ""}
+                      </button>
+                    </th>
+                    <th className="w-24 px-2 py-3 text-right">Time left</th>
+                    <th className="w-28 px-4 py-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => handleSort("updatedAt")}
+                        className="transition-colors hover:text-ink"
+                      >
+                        Modified {sortKey === "updatedAt" ? (sortAsc ? "↑" : "↓") : ""}
+                      </button>
+                    </th>
+                  </tr>
+                </thead>
+
+                <tbody className="divide-y divide-line">
+                  {filteredDownloads.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-24 text-center">
+                        <div className="mx-auto max-w-xs space-y-2">
+                          <ArrowDownCircle
+                            className="mx-auto h-7 w-7 text-ink-3"
+                            strokeWidth={1.5}
+                          />
+                          <div className="text-sm font-medium text-ink">
+                            {searchQuery.trim() ? "No downloads match" : "No downloads yet"}
+                          </div>
+                          <p className="text-xs leading-relaxed text-ink-3">
+                            Click Add URL above or start any download in your browser.
+                          </p>
+                        </div>
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredDownloads.map((item, rowIdx) => {
+                      const Icon = getFileIcon(item.category);
+                      const progress =
+                        item.status === "completed"
+                          ? 100
+                          : getProgressPercent(item.downloadedBytes, item.totalBytes);
+                      const isSelected = selectedIds.has(item.id);
+                      const isActiveRow = detailId === item.id && panelOpen;
+
+                      return (
+                        <tr
+                          key={item.id}
+                          onClick={() => {
+                            setDetailId(item.id);
+                            setPanelActivity(null);
+                            setPanelOpen(true);
+                          }}
+                          onDoubleClick={(e) => {
+                            e.preventDefault();
+                            setDetailId(item.id);
+                            setContextMenu({ item, x: e.clientX, y: e.clientY });
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault();
+                            setDetailId(item.id);
+                            setContextMenu({ item, x: e.clientX, y: e.clientY });
+                          }}
+                          className={`anim-row ${rowHeightClass} cursor-pointer transition-[background-color,box-shadow] duration-200 ${
+                            isActiveRow
+                              ? "bg-raised shadow-[inset_2px_0_0_#10B981]"
+                              : isSelected
+                                ? "bg-card"
+                                : "hover:bg-card"
+                          }`}
+                          style={{ animationDelay: `${Math.min(rowIdx * 24, 144)}ms` }}
+                        >
+                          <td className="px-4" onClick={(e) => e.stopPropagation()}>
+                            <Checkbox
+                              checked={isSelected}
+                              onChange={() => toggleRowSelect(item.id)}
+                              ariaLabel={`Select ${item.safeFilename}`}
+                            />
+                          </td>
+
+                          <td className="px-2">
+                            <div className="flex items-center gap-3">
+                              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-sidebar text-ink-3">
+                                <Icon className="h-4 w-4" strokeWidth={1.5} />
+                              </div>
+                              <div className="min-w-0">
+                                <div className="truncate font-medium text-ink">
+                                  {item.safeFilename}
+                                </div>
+                                <div className="truncate text-xs text-ink-3">
+                                  {CATEGORY_LABELS[item.category]} · {item.host}
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+
+                          <td className="px-2 text-right font-mono text-xs tabular-nums text-ink-2">
+                            {item.status === "downloading" && !item.totalBytes
+                              ? "Connecting"
+                              : formatBytes(item.totalBytes)}
+                          </td>
+
+                          <td className="px-4">
+                            {item.status === "completed" ? (
+                              <span className="inline-flex items-center gap-1.5 text-xs text-ink-2">
+                                <CheckCircle2
+                                  className="h-3.5 w-3.5 text-accent"
+                                  strokeWidth={1.5}
+                                />
+                                Complete
+                              </span>
+                            ) : item.status === "paused" ? (
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between text-xs">
+                                  <span className="inline-flex items-center gap-1 text-semantic-warn">
+                                    <Pause className="h-3 w-3" strokeWidth={1.5} />
+                                    Paused
+                                  </span>
+                                  <span className="font-mono tabular-nums text-ink-3">
+                                    {progress}%
+                                  </span>
+                                </div>
+                                <div className="h-1 w-full overflow-hidden rounded-full bg-raised">
+                                  <div
+                                    className="h-full rounded-full bg-semantic-warn transition-[width] duration-300"
+                                    style={{ width: `${progress}%` }}
+                                  />
+                                </div>
+                              </div>
+                            ) : item.status === "failed" ? (
+                              isPermissionBlockedError(item.errorCode, item.errorMessage) ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setBlockedNoticeItem(item);
+                                  }}
+                                  className="inline-flex items-center gap-1.5 rounded-md border border-line-strong bg-raised px-2 py-0.5 text-xs text-ink-2 transition-colors hover:bg-line-strong hover:text-ink"
+                                >
+                                  <Lock className="h-3 w-3 text-ink-3" strokeWidth={1.7} />
+                                  Not allowed
+                                </button>
+                              ) : (
+                                <span className="inline-flex items-center gap-1.5 text-xs text-semantic-danger">
+                                  <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.5} />
+                                  Failed · {item.errorCode ?? "Error"}
+                                </span>
+                              )
+                            ) : item.status === "queued" ? (
+                              <span className="inline-flex items-center gap-1.5 text-xs text-ink-3">
+                                <Clock className="h-3.5 w-3.5" strokeWidth={1.5} />
+                                Queued
+                              </span>
+                            ) : item.status === "scheduled" ? (
+                              <span
+                                className="inline-flex items-center gap-1.5 text-xs text-ink-2"
+                                title={item.scheduledAt ?? undefined}
+                              >
+                                <CalendarClock
+                                  className="h-3.5 w-3.5 shrink-0 text-accent"
+                                  strokeWidth={1.6}
+                                />
+                                <span className="truncate">
+                                  {item.scheduledAt && !Number.isNaN(Date.parse(item.scheduledAt))
+                                    ? new Date(item.scheduledAt).toLocaleString(undefined, {
+                                        month: "short",
+                                        day: "numeric",
+                                        hour: "numeric",
+                                        minute: "2-digit",
+                                      })
+                                    : item.scheduledAt ?? "Scheduled"}
+                                </span>
+                              </span>
+                            ) : item.status === "cancelled" ? (
+                              <span className="text-xs text-ink-3">Cancelled</span>
+                            ) : item.status === "downloading" && item.downloadedBytes === 0 && !item.totalBytes ? (
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between text-xs">
+                                  <span className="font-medium text-accent-ink">Connecting…</span>
+                                  <span className="font-mono text-[11px] text-ink-3">Waiting</span>
+                                </div>
+                                <div className="h-1 w-full overflow-hidden rounded-full bg-raised">
+                                  <div className="anim-connecting h-full rounded-full bg-accent" />
+                                </div>
+                              </div>
+                            ) : (
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between font-mono text-xs tabular-nums">
+                                  <span className="text-accent-ink">
+                                    {item.totalBytes
+                                      ? `${progress}%`
+                                      : formatBytes(item.downloadedBytes)}
+                                  </span>
+                                  <span className="text-ink-3">
+                                    {formatSpeed(item.speedBytesPerSec)}
+                                  </span>
+                                </div>
+                                <div className="h-1 w-full overflow-hidden rounded-full bg-raised">
+                                  {item.totalBytes ? (
+                                    <div
+                                      className="h-full rounded-full bg-accent transition-[width] duration-300"
+                                      style={{ width: `${progress}%` }}
+                                    />
+                                  ) : (
+                                    <div className="anim-connecting h-full rounded-full bg-accent" />
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                          </td>
+
+                          <td className="px-2 text-right font-mono text-xs tabular-nums text-ink-2">
+                            {item.status === "downloading"
+                              ? formatEta(
+                                  item.totalBytes,
+                                  item.downloadedBytes,
+                                  item.speedBytesPerSec
+                                )
+                              : "—"}
+                          </td>
+
+                          <td className="px-4 text-right text-xs text-ink-3">
+                            {formatDateLabel(item.updatedAt)}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {/* Footer status bar cleanly inside center card */}
+          <footer className="flex h-11 shrink-0 items-center justify-between border-t border-line bg-base/70 px-4 text-xs">
+            <div className="flex items-center gap-3">
+              <div className="flex items-center gap-2">
+                <Checkbox
+                  id="select-all-footer"
+                  checked={allVisibleSelected}
+                  onChange={toggleSelectAll}
+                  ariaLabel="Select all downloads"
+                />
+                <label
+                  htmlFor="select-all-footer"
+                  className="cursor-pointer select-none text-ink-2"
+                >
+                  Select all
+                </label>
+              </div>
+              <span className="font-mono tabular-nums text-ink-3">
+                {selectedIds.size > 0
+                  ? `${selectedIds.size} selected`
+                  : `${counts.active} active · ${counts.completed} complete`}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-4">
+              <span className="hidden font-mono text-[11px] text-ink-3 sm:inline">
+                {platformLabel}
+              </span>
+              <div className="flex items-center gap-2 font-mono tabular-nums">
+                <span className="text-ink-3">Speed</span>
+                <span className="font-medium text-accent-ink">
+                  {formatSpeed(counts.aggregateSpeed)}
+                </span>
+              </div>
+            </div>
+          </footer>
+        </main>
+      </div>
+
+      {/* 3. RIGHT DETAIL PANEL — Independent FULL-HEIGHT floating rounded card */}
+      <DownloadDetailsDrawer
+        isOpen={panelOpen}
+        item={selectedItem}
+        activity={panelActivity}
+        counts={counts}
+        cpuSamples={cpuSamples}
+        cpuPercent={cpuPercent}
+        cpuCoreCount={cpuCoreCount}
+        speedSamplesKbps={speedSamplesKbps}
+        speedCurrentKbps={speedCurrentKbps}
+        speedScaleMode={settings.speedScaleMode}
+        uiMode={settings.uiMode}
+        isDesktop={isDesktop}
+        onClose={() => setPanelOpen(false)}
+        onPause={(id) => pauseIds([id])}
+        onResume={(id) => resumeIds([id])}
+        onRetry={(id) => resumeIds([id])}
+        onRemove={(id) => handleRemoveIds([id])}
+        onStopAll={handleStopAll}
+        onOpenFolder={handleOpenFolder}
+        onCategoryChange={handleCategoryChange}
+      />
+
+      <NotificationCenter
+        items={notifications}
+        position={settings.notificationPosition}
+        onDismiss={dismissNotification}
+      />
+
+      <FileContextMenu
+        item={contextMenu?.item ?? null}
+        x={contextMenu?.x ?? 0}
+        y={contextMenu?.y ?? 0}
+        onClose={() => setContextMenu(null)}
+        onOpenFile={handleOpenFile}
+        onShowInFolder={(item) => handleOpenFolder(item.destination)}
+        onResume={(id) => resumeIds([id])}
+        onPause={(id) => pauseIds([id])}
+        onDownloadAgain={handleRedownload}
+        onOpenSpeedLimit={() => openSettings("network")}
+        onMoveCategory={handleCategoryChange}
+        onMoveQueue={handleQueueMove}
+        onCopyLink={handleCopyLink}
+        onShowDetails={(id) => {
+          setDetailId(id);
+          setPanelActivity(null);
+          setPanelOpen(true);
+        }}
+        onDelete={(id) => handleRemoveIds([id], false)}
+        onDeleteWithFiles={(id) => handleRemoveIds([id], true)}
+      />
+
+      <AddDownloadModal
+        isOpen={addModalOpen}
+        isDesktop={isDesktop}
+        backendMode={backendMode}
+        smartSort={settings.autoCategorizeSubfolders}
+        initialUrl={modalInitialUrl}
+        defaultFolder={settings.defaultFolder}
+        disk={diskSpace}
+        onClose={() => setAddModalOpen(false)}
+        onConfirm={handleConfirmAdd}
+      />
+
+      <ConfirmActionModal
+        state={confirmAction}
+        onClose={() => setConfirmAction(null)}
+      />
+
+      <SiteBlockedModal
+        item={blockedNoticeItem}
+        onClose={() => setBlockedNoticeItem(null)}
+        onRemove={(id) => void executeRemoveIds([id], false)}
+      />
+
+      <DownloadCompleteModal
+        item={completedModalItem}
+        smartSort={settings.autoCategorizeSubfolders}
+        onOpen={(item) => void handleOpenFile(item)}
+        onShowInFolder={(item) => void handleOpenFolder(item.destination)}
+        onClose={() => setCompletedModalItem(null)}
+      />
+
+      <ConfirmPopupModal
+        request={confirmRequest}
+        backendMode={backendMode}
+        defaultFolder={settings.defaultFolder}
+        smartSort={settings.autoCategorizeSubfolders}
+        connectionsPerDownload={settings.connectionsPerDownload}
+        onClose={() => setConfirmRequest(null)}
+        onStart={handleConfirmBridgeStart}
+      />
+
+      <SettingsView
+        isOpen={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        settings={settings}
+        initialSection={settingsSection}
+        platformLabel={platformLabel}
+        isDesktop={isDesktop}
+        stats={stats}
+        statsLoading={statsLoading}
+        onRefreshStats={() => void refreshStats()}
+        onRequestResetStats={handleRequestResetStats}
+        onUpdate={handleUpdateSettings}
+        onResetDefaults={handleResetSettings}
+        onExportDiagnostics={handleExportDiagnostics}
+        onClearCompleted={handleClearCompleted}
+        onTestNotification={(kind) =>
+          notify(
+            kind,
+            "Test notification",
+            "Sorted cleanly into Downloads/Zentra/Documents",
+            true
+          )
+        }
+        completedCount={counts.completed}
+      />
+    </div>
+  );
+}

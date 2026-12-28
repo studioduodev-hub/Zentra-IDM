@@ -1,0 +1,423 @@
+//! Local Native Messaging Host bridge for Chrome/Edge → Zentra desktop app.
+//!
+//! Architecture:
+//! - When launched with a `chrome-extension://` or `moz-extension://` argument,
+//!   `zentra.exe` runs in Native Messaging stdio mode (4-byte LE length prefix
+//!   followed by UTF-8 JSON per Chrome Native Messaging specification).
+//! - It authenticates with a per-user random token stored in the app data dir
+//!   and forwards the validated request to the running desktop window over
+//!   loopback `127.0.0.1:49321`.
+//! - The running desktop window brings itself to focus and emits
+//!   `bridge-download-request` to display the Download Confirmation Popup.
+
+use crate::engine::media;
+use crate::security;
+use serde::{Deserialize, Serialize};
+use std::io::{self, Read, Write};
+use std::path::PathBuf;
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use uuid::Uuid;
+
+pub const BRIDGE_ADDR: &str = "127.0.0.1:49321";
+const MAX_MESSAGE_BYTES: usize = 1024 * 1024; // 1 MB safety cap
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeDownloadPopupPayload {
+    pub url: String,
+    pub host: String,
+    pub filename: String,
+    pub quality_label: String,
+    pub format_id: String,
+    pub ext: String,
+    pub category: String,
+    pub estimated_bytes: Option<u64>,
+    pub source: String,
+    pub is_media: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct BridgeEnvelope {
+    token: String,
+    message: serde_json::Value,
+}
+
+#[derive(Debug, Serialize)]
+struct BridgeReply {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    formats: Option<Vec<media::MediaFormatOption>>,
+}
+
+pub fn token_file_path() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("zentra")
+        .join("bridge.token")
+}
+
+pub fn ensure_bridge_token() -> Result<String, String> {
+    let path = token_file_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Could not create bridge token folder: {e}"))?;
+    }
+    let token = Uuid::new_v4().to_string();
+    std::fs::write(&path, &token)
+        .map_err(|e| format!("Could not write bridge token: {e}"))?;
+    Ok(token)
+}
+
+/// Returns true when Chrome/Edge launched this executable as a Native Messaging host.
+pub fn is_native_messaging_invocation() -> bool {
+    std::env::args().any(|arg| {
+        arg.starts_with("chrome-extension://") || arg.starts_with("moz-extension://")
+    })
+}
+
+/// Encodes a JSON value using Chromium's 4-byte little-endian length prefix.
+pub fn encode_native_message(json: &[u8]) -> Result<Vec<u8>, String> {
+    if json.len() > MAX_MESSAGE_BYTES {
+        return Err("Message exceeds 1 MB Native Messaging limit.".to_string());
+    }
+    let mut out = Vec::with_capacity(4 + json.len());
+    out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+    out.extend_from_slice(json);
+    Ok(out)
+}
+
+/// Decodes a Chromium length-prefixed frame from any reader.
+pub fn read_native_message<R: Read>(reader: &mut R) -> Result<Vec<u8>, String> {
+    let mut len_buf = [0u8; 4];
+    reader
+        .read_exact(&mut len_buf)
+        .map_err(|e| format!("Failed reading length header: {e}"))?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_MESSAGE_BYTES {
+        return Err(format!("Invalid Native Messaging frame length: {len}"));
+    }
+    let mut body = vec![0u8; len];
+    reader
+        .read_exact(&mut body)
+        .map_err(|e| format!("Failed reading message body: {e}"))?;
+    Ok(body)
+}
+
+/// Runs when Chrome/Edge launches `zentra.exe` as a Native Messaging host.
+pub fn run_native_host_stdio() -> i32 {
+    let mut stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    let raw = match read_native_message(&mut stdin) {
+        Ok(b) => b,
+        Err(err) => {
+            let reply = serde_json::to_vec(&BridgeReply {
+                ok: false,
+                error: Some(err),
+                formats: None,
+            })
+            .unwrap_or_default();
+            if let Ok(frame) = encode_native_message(&reply) {
+                let _ = stdout.write_all(&frame);
+                let _ = stdout.flush();
+            }
+            return 1;
+        }
+    };
+
+    let msg: serde_json::Value = match serde_json::from_slice(&raw) {
+        Ok(v) => v,
+        Err(err) => {
+            let reply = serde_json::to_vec(&BridgeReply {
+                ok: false,
+                error: Some(format!("Invalid JSON: {err}")),
+                formats: None,
+            })
+            .unwrap_or_default();
+            if let Ok(frame) = encode_native_message(&reply) {
+                let _ = stdout.write_all(&frame);
+                let _ = stdout.flush();
+            }
+            return 1;
+        }
+    };
+
+    let token = std::fs::read_to_string(token_file_path())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+
+    let reply_bytes = forward_to_desktop_app(&token, msg).unwrap_or_else(|err| {
+        serde_json::to_vec(&BridgeReply {
+            ok: false,
+            error: Some(err),
+            formats: None,
+        })
+        .unwrap_or_default()
+    });
+
+    if let Ok(frame) = encode_native_message(&reply_bytes) {
+        let _ = stdout.write_all(&frame);
+        let _ = stdout.flush();
+    }
+    0
+}
+
+fn forward_to_desktop_app(token: &str, message: serde_json::Value) -> Result<Vec<u8>, String> {
+    use std::io::{BufRead, BufReader as StdBufReader};
+    use std::net::TcpStream as StdTcpStream;
+    use std::time::Duration;
+
+    let mut stream = StdTcpStream::connect_timeout(
+        &BRIDGE_ADDR
+            .parse()
+            .map_err(|e| format!("Invalid bridge address: {e}"))?,
+        Duration::from_secs(2),
+    )
+    .map_err(|_| "Zentra desktop app is not running. Launch Zentra first.".to_string())?;
+
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let envelope = serde_json::json!({
+        "token": token,
+        "message": message,
+    });
+    let line = format!("{}\n", envelope);
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|e| format!("Failed sending to desktop app: {e}"))?;
+    stream.flush().ok();
+
+    let mut reader = StdBufReader::new(stream);
+    let mut response = String::new();
+    reader
+        .read_line(&mut response)
+        .map_err(|e| format!("Failed reading desktop response: {e}"))?;
+    Ok(response.trim().as_bytes().to_vec())
+}
+
+/// Starts the loopback bridge listener inside the running Zentra desktop app.
+pub fn spawn_bridge_server(app: AppHandle) {
+    let token = match ensure_bridge_token() {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+
+    tokio::spawn(async move {
+        let listener = match TcpListener::bind(BRIDGE_ADDR).await {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => continue,
+            };
+            let app_clone = app.clone();
+            let expected_token = token.clone();
+            tokio::spawn(async move {
+                let _ = handle_client(app_clone, expected_token, stream).await;
+            });
+        }
+    });
+}
+
+async fn handle_client(
+    app: AppHandle,
+    expected_token: String,
+    stream: TcpStream,
+) -> Result<(), String> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    reader
+        .read_line(&mut line)
+        .await
+        .map_err(|e| format!("Read error: {e}"))?;
+
+    if line.len() > MAX_MESSAGE_BYTES {
+        write_reply(&mut write_half, BridgeReply {
+            ok: false,
+            error: Some("Message too large.".to_string()),
+            formats: None,
+        })
+        .await;
+        return Ok(());
+    }
+
+    let env: BridgeEnvelope = match serde_json::from_str(&line) {
+        Ok(e) => e,
+        Err(err) => {
+            write_reply(&mut write_half, BridgeReply {
+                ok: false,
+                error: Some(format!("Malformed envelope: {err}")),
+                formats: None,
+            })
+            .await;
+            return Ok(());
+        }
+    };
+
+    if env.token != expected_token {
+        write_reply(&mut write_half, BridgeReply {
+            ok: false,
+            error: Some("Unauthorized bridge client.".to_string()),
+            formats: None,
+        })
+        .await;
+        return Ok(());
+    }
+
+    let msg_type = env
+        .message
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    match msg_type {
+        "PING" => {
+            write_reply(&mut write_half, BridgeReply {
+                ok: true,
+                error: None,
+                formats: None,
+            })
+            .await;
+        }
+        "FETCH_FORMATS" => {
+            let raw_url = env
+                .message
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let info = media::fetch_media_formats(raw_url).await;
+            write_reply(&mut write_half, BridgeReply {
+                ok: info.valid,
+                error: info.error,
+                formats: if info.valid { Some(info.formats) } else { None },
+            })
+            .await;
+        }
+        "ADD_DOWNLOAD" | "CONFIRM_MEDIA_DOWNLOAD" => {
+            let raw_url = env
+                .message
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let parsed = match security::validate_http_url(raw_url) {
+                Ok(u) => u,
+                Err(err) => {
+                    write_reply(&mut write_half, BridgeReply {
+                        ok: false,
+                        error: Some(err.to_string()),
+                        formats: None,
+                    })
+                    .await;
+                    return Ok(());
+                }
+            };
+
+            let host = parsed.host_str().unwrap_or("unknown").to_string();
+            let raw_name = env
+                .message
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| security::extract_safe_filename_from_url(&parsed));
+            let filename = security::sanitize_filename(&raw_name);
+            let category = env
+                .message
+                .get("category")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| security::detect_category_from_filename(&filename).to_string());
+
+            let popup_payload = BridgeDownloadPopupPayload {
+                url: parsed.to_string(),
+                host,
+                filename,
+                quality_label: env
+                    .message
+                    .get("qualityLabel")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Direct file")
+                    .to_string(),
+                format_id: env
+                    .message
+                    .get("formatId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                ext: env
+                    .message
+                    .get("ext")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                category,
+                estimated_bytes: env.message.get("estimatedBytes").and_then(|v| v.as_u64()),
+                source: env
+                    .message
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("browser-extension")
+                    .to_string(),
+                is_media: msg_type == "CONFIRM_MEDIA_DOWNLOAD",
+            };
+
+            // Bring Zentra window to front so the Download Confirmation Popup is immediate
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            let _ = app.emit("bridge-download-request", popup_payload);
+
+            write_reply(&mut write_half, BridgeReply {
+                ok: true,
+                error: None,
+                formats: None,
+            })
+            .await;
+        }
+        other => {
+            write_reply(&mut write_half, BridgeReply {
+                ok: false,
+                error: Some(format!("Unknown message type: {other}")),
+                formats: None,
+            })
+            .await;
+        }
+    }
+
+    Ok(())
+}
+
+async fn write_reply(stream: &mut tokio::net::tcp::OwnedWriteHalf, reply: BridgeReply) {
+    if let Ok(mut json) = serde_json::to_vec(&reply) {
+        json.push(b'\n');
+        let _ = stream.write_all(&json).await;
+        let _ = stream.flush().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn encodes_and_decodes_native_message_frame() {
+        let payload = br#"{"type":"PING"}"#;
+        let encoded = encode_native_message(payload).unwrap();
+        assert_eq!(encoded.len(), 4 + payload.len());
+        let mut cursor = Cursor::new(encoded);
+        let decoded = read_native_message(&mut cursor).unwrap();
+        assert_eq!(decoded.as_slice(), payload);
+    }
+}

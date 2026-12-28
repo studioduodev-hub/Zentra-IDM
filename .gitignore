@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+.pnp/
+.pnp.js
+
+# Build outputs
+dist/
+dist-ssr/
+release/
+src-tauri/target/
+
+# Logs & OS files
+*.log
+.DS_Store
+Thumbs.db
+
+# Env & local secrets
+.env
+.env.*
+!.env.example
+
+# Editor
+.vscode/
+.idea/
+
+# Local SQLite DBs & personal engine state
+*.db
+*.db-shm
+*.db-wal
+data/
+*.tmp
+Error PIc/

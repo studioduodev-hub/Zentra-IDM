@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Zentra</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="card">
+      <header class="header">
+        <div class="brand">
+          <img src="icons/icon48.png" alt="Zentra" class="logo" />
+          <div>
+            <div class="title">Zentra</div>
+            <div class="subtitle">Download Bridge · v0.3.0</div>
+          </div>
+        </div>
+        <span id="status-pill" class="pill">Checking</span>
+      </header>
+
+      <div class="section">
+        <label class="toggle-row" for="auto-capture">
+          <div>
+            <div class="row-title">Auto-capture downloads</div>
+            <div class="row-desc">Hand off new browser downloads when Zentra is connected.</div>
+          </div>
+          <input id="auto-capture" type="checkbox" class="toggle-input" />
+        </label>
+      </div>
+
+      <form id="send-form" class="section">
+        <label class="field-label" for="manual-url">Send URL manually</label>
+        <div class="input-row">
+          <input
+            id="manual-url"
+            type="url"
+            placeholder="https://example.org/file.zip"
+            required
+          />
+          <button type="submit" class="btn-primary">Send</button>
+        </div>
+      </form>
+
+      <footer class="footer">
+        <span id="status-note" class="note">Ready</span>
+        <button id="check-btn" type="button" class="btn-link">Check connection</button>
+      </footer>
+    </div>
+    <script src="popup.js"></script>
+  </body>
+</html>
