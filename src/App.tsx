@@ -50,8 +50,6 @@ import {
   Package,
   PanelLeftClose,
   PanelLeftOpen,
-  PanelRightClose,
-  PanelRightOpen,
   Pause,
   Play,
   Plus,
@@ -77,10 +75,6 @@ import {
   type ConfirmStartOptions,
 } from "./components/ConfirmPopupModal";
 import { DownloadCompleteModal } from "./components/DownloadCompleteModal";
-import {
-  DownloadDetailsDrawer,
-  type PanelActivity,
-} from "./components/DownloadDetailsDrawer";
 import { FileContextMenu } from "./components/FileContextMenu";
 import { NotificationCenter } from "./components/NotificationCenter";
 import { QueueView } from "./components/QueueView";
@@ -157,10 +151,6 @@ function formatDateLabel(raw: string): string {
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 
-function nowTimeLabel(): string {
-  return new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
-
 type SortKey = "safeFilename" | "totalBytes" | "status" | "updatedAt";
 
 export default function App() {
@@ -178,8 +168,6 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [detailId, setDetailId] = useState<string | null>(null);
-  const [panelOpen, setPanelOpen] = useState(true);
-  const [panelActivity, setPanelActivity] = useState<PanelActivity | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     item: DownloadItem;
     x: number;
@@ -200,15 +188,11 @@ export default function App() {
   const [notifications, setNotifications] = useState<ToastNotification[]>([]);
   const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
   const backendModeRef = useRef<BackendMode>("none");
-  const [cpuSamples, setCpuSamples] = useState<number[]>(() =>
-    Array(MONITOR_SAMPLES).fill(0)
-  );
   const [cpuPercent, setCpuPercent] = useState<number>(0);
   const [cpuCoreCount, setCpuCoreCount] = useState<number | undefined>(undefined);
   const [speedSamplesKbps, setSpeedSamplesKbps] = useState<number[]>(() =>
     Array(MONITOR_SAMPLES).fill(0)
   );
-  const [speedCurrentKbps, setSpeedCurrentKbps] = useState<number>(0);
   const settingsLoadedRef = useRef(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const latestSpeedRef = useRef(0);
@@ -264,21 +248,13 @@ export default function App() {
   const showToast = (msg: string) => notify("info", msg);
 
   const openPanelWithActivity = (
-    action: PanelActivity["action"],
-    title: string,
-    description: string,
-    items: string[],
+    _action: "paused" | "resumed" | "stopped-all" | "removed" | "info",
+    _title: string,
+    _description: string,
+    _items: string[],
     focusId?: string | null
   ) => {
-    setPanelActivity({
-      action,
-      title,
-      description,
-      items,
-      timestamp: nowTimeLabel(),
-    });
     if (focusId !== undefined) setDetailId(focusId);
-    setPanelOpen(true);
   };
 
   // Global keyboard shortcuts (Ctrl+B / Ctrl+K / Ctrl+N / Ctrl+,)
@@ -537,21 +513,18 @@ export default function App() {
 
       if (backendMode !== "none") {
         const speedKbps = latestSpeedRef.current;
-        setSpeedCurrentKbps(speedKbps);
         setSpeedSamplesKbps((prev) => [...prev.slice(1 - MONITOR_SAMPLES), speedKbps]);
         const info = await apiGetCpuUsage(backendMode).catch(() => null);
         if (info) {
           const clamped = Math.max(0, Math.min(100, info.usagePercent));
           setCpuPercent(clamped);
           setCpuCoreCount(info.coreCount);
-          setCpuSamples((prev) => [...prev.slice(1 - MONITOR_SAMPLES), clamped]);
         }
         return;
       }
 
       // Honest offline state: never invent fake KB/s speeds!
       setCpuPercent(0);
-      setSpeedCurrentKbps(0);
     }, 1000);
 
     return () => window.clearInterval(timer);
@@ -588,11 +561,6 @@ export default function App() {
       return sortAsc ? cmp : -cmp;
     });
   }, [downloads, sidebarFilter, searchQuery, sortKey, sortAsc]);
-
-  const selectedItem = useMemo(
-    () => downloads.find((d) => d.id === detailId) ?? null,
-    [downloads, detailId]
-  );
 
   const allVisibleSelected =
     filteredDownloads.length > 0 &&
@@ -1695,20 +1663,6 @@ export default function App() {
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setPanelOpen((prev) => !prev)}
-              title={panelOpen ? "Close right panel" : "Open right panel"}
-              aria-label={panelOpen ? "Close right panel" : "Open right panel"}
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line-strong bg-card text-ink-3 transition-colors hover:bg-raised hover:text-ink"
-            >
-              {panelOpen ? (
-                <PanelRightClose className="h-4 w-4 text-accent-ink" strokeWidth={1.5} />
-              ) : (
-                <PanelRightOpen className="h-4 w-4" strokeWidth={1.5} />
-              )}
-            </button>
-
             {backendMode === "tauri" && (
               <div className="ml-1 flex shrink-0 items-center gap-0.5 border-l border-line pl-2">
                 <button
@@ -1836,16 +1790,12 @@ export default function App() {
                           ? 100
                           : getProgressPercent(item.downloadedBytes, item.totalBytes);
                       const isSelected = selectedIds.has(item.id);
-                      const isActiveRow = detailId === item.id && panelOpen;
+                      const isActiveRow = detailId === item.id;
 
                       return (
                         <tr
                           key={item.id}
-                          onClick={() => {
-                            setDetailId(item.id);
-                            setPanelActivity(null);
-                            setPanelOpen(true);
-                          }}
+                          onClick={() => setDetailId(item.id)}
                           onDoubleClick={(e) => {
                             e.preventDefault();
                             setDetailId(item.id);
@@ -2073,30 +2023,6 @@ export default function App() {
         </main>
       </div>
 
-      {/* 3. RIGHT DETAIL PANEL — Independent FULL-HEIGHT floating rounded card */}
-      <DownloadDetailsDrawer
-        isOpen={panelOpen}
-        item={selectedItem}
-        activity={panelActivity}
-        counts={counts}
-        cpuSamples={cpuSamples}
-        cpuPercent={cpuPercent}
-        cpuCoreCount={cpuCoreCount}
-        speedSamplesKbps={speedSamplesKbps}
-        speedCurrentKbps={speedCurrentKbps}
-        speedScaleMode={settings.speedScaleMode}
-        uiMode={settings.uiMode}
-        isDesktop={isDesktop}
-        onClose={() => setPanelOpen(false)}
-        onPause={(id) => pauseIds([id])}
-        onResume={(id) => resumeIds([id])}
-        onRetry={(id) => resumeIds([id])}
-        onRemove={(id) => handleRemoveIds([id])}
-        onStopAll={handleStopAll}
-        onOpenFolder={handleOpenFolder}
-        onCategoryChange={handleCategoryChange}
-      />
-
       <NotificationCenter
         items={notifications}
         position={settings.notificationPosition}
@@ -2117,11 +2043,7 @@ export default function App() {
         onMoveCategory={handleCategoryChange}
         onMoveQueue={handleQueueMove}
         onCopyLink={handleCopyLink}
-        onShowDetails={(id) => {
-          setDetailId(id);
-          setPanelActivity(null);
-          setPanelOpen(true);
-        }}
+        onShowDetails={(id) => setDetailId(id)}
         onDelete={(id) => handleRemoveIds([id], false)}
         onDeleteWithFiles={(id) => handleRemoveIds([id], true)}
       />

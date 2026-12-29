@@ -21,6 +21,7 @@ use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 
 pub const BRIDGE_ADDR: &str = "127.0.0.1:49321";
+pub const HTTP_BRIDGE_ADDR: &str = "127.0.0.1:49322";
 const MAX_MESSAGE_BYTES: usize = 1024 * 1024; // 1 MB safety cap
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -395,6 +396,234 @@ async fn handle_client(
         }
     }
 
+    Ok(())
+}
+
+/// Starts the loopback HTTP bridge on `127.0.0.1:49322` so the Chrome/Edge extension
+/// talks directly to the installed `Zentra.exe` without requiring `START-ZENTRA.bat`
+/// or manual Native Messaging registry setup.
+pub fn spawn_http_bridge_server(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let listener = match TcpListener::bind(HTTP_BRIDGE_ADDR).await {
+            Ok(l) => l,
+            Err(_) => return,
+        };
+
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(pair) => pair,
+                Err(_) => continue,
+            };
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = handle_http_client(app_clone, stream).await;
+            });
+        }
+    });
+}
+
+fn allowed_cors_origin(origin: &str) -> &str {
+    if origin.starts_with("chrome-extension://")
+        || origin.starts_with("moz-extension://")
+        || origin.starts_with("http://localhost:")
+        || origin.starts_with("http://127.0.0.1:")
+    {
+        origin
+    } else {
+        ""
+    }
+}
+
+async fn write_http_response(
+    stream: &mut TcpStream,
+    status: &str,
+    origin: &str,
+    body: &str,
+) {
+    let cors = allowed_cors_origin(origin);
+    let cors_hdr = if cors.is_empty() {
+        String::new()
+    } else {
+        format!("Access-Control-Allow-Origin: {cors}\r\nVary: Origin\r\n")
+    };
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\n{cors_hdr}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(resp.as_bytes()).await;
+    let _ = stream.flush().await;
+}
+
+async fn handle_http_client(app: AppHandle, mut stream: TcpStream) -> Result<(), String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("HTTP read error: {e}"))?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > MAX_MESSAGE_BYTES {
+            return Err("HTTP request too large.".to_string());
+        }
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+
+    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = header_text.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let target = parts.next().unwrap_or("/");
+
+    let mut content_length: usize = 0;
+    let mut origin = String::new();
+    for h in lines {
+        if let Some((k, v)) = h.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            if key == "content-length" {
+                content_length = val.parse::<usize>().unwrap_or(0).min(MAX_MESSAGE_BYTES);
+            } else if key == "origin" {
+                origin = val.to_string();
+            }
+        }
+    }
+
+    if method == "OPTIONS" {
+        write_http_response(&mut stream, "204 No Content", &origin, "").await;
+        return Ok(());
+    }
+
+    let mut body_bytes = buf[header_end + 4..].to_vec();
+    while body_bytes.len() < content_length {
+        let n = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| format!("HTTP body read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        body_bytes.extend_from_slice(&chunk[..n]);
+    }
+    if body_bytes.len() > content_length {
+        body_bytes.truncate(content_length);
+    }
+
+    let parsed_target = url::Url::parse(&format!("http://{HTTP_BRIDGE_ADDR}{target}"))
+        .unwrap_or_else(|_| url::Url::parse(&format!("http://{HTTP_BRIDGE_ADDR}/")).expect("valid base"));
+    let path = parsed_target.path();
+
+    match (method, path) {
+        ("GET", "/api/platform") => {
+            let payload = serde_json::json!({
+                "ok": true,
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "appVersion": env!("CARGO_PKG_VERSION"),
+                "mode": "desktop"
+            });
+            write_http_response(&mut stream, "200 OK", &origin, &payload.to_string()).await;
+        }
+        ("GET", "/api/capture-config") => {
+            let payload = serde_json::json!({
+                "enabled": true,
+                "interceptAll": true,
+                "fileTypes": ""
+            });
+            write_http_response(&mut stream, "200 OK", &origin, &payload.to_string()).await;
+        }
+        ("GET", "/api/media/formats") => {
+            let raw_url = parsed_target
+                .query_pairs()
+                .find(|(k, _)| k == "url")
+                .map(|(_, v)| v.to_string())
+                .unwrap_or_default();
+            let info = media::fetch_media_formats(&raw_url).await;
+            let body = serde_json::to_string(&info).unwrap_or_else(|_| r#"{"valid":false}"#.to_string());
+            write_http_response(&mut stream, "200 OK", &origin, &body).await;
+        }
+        ("POST", "/api/bridge/request") => {
+            let val: serde_json::Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(_) => {
+                    write_http_response(&mut stream, "400 Bad Request", &origin, r#"{"ok":false,"error":"Invalid JSON"}"#).await;
+                    return Ok(());
+                }
+            };
+            let raw_url = val.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let parsed = match security::validate_http_url(raw_url) {
+                Ok(u) => u,
+                Err(err) => {
+                    let err_json = serde_json::json!({ "ok": false, "error": err.to_string() });
+                    write_http_response(&mut stream, "400 Bad Request", &origin, &err_json.to_string()).await;
+                    return Ok(());
+                }
+            };
+            let host = parsed.host_str().unwrap_or("unknown").to_string();
+            let raw_name = val
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| security::extract_safe_filename_from_url(&parsed));
+            let filename = security::sanitize_filename(&raw_name);
+            let category = val
+                .get("category")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| security::detect_category_from_filename(&filename).to_string());
+            let is_media = val.get("isMedia").and_then(|v| v.as_bool()).unwrap_or(false)
+                || val.get("type").and_then(|v| v.as_str()) == Some("CONFIRM_MEDIA_DOWNLOAD");
+
+            let popup_payload = BridgeDownloadPopupPayload {
+                url: parsed.to_string(),
+                host,
+                filename,
+                quality_label: val
+                    .get("qualityLabel")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Direct file")
+                    .to_string(),
+                format_id: val
+                    .get("formatId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                ext: val
+                    .get("ext")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                category,
+                estimated_bytes: val.get("estimatedBytes").and_then(|v| v.as_u64()),
+                source: val
+                    .get("source")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("browser-extension")
+                    .to_string(),
+                is_media,
+            };
+
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+            let _ = app.emit("bridge-download-request", popup_payload);
+            write_http_response(&mut stream, "200 OK", &origin, r#"{"ok":true}"#).await;
+        }
+        _ => {
+            write_http_response(&mut stream, "404 Not Found", &origin, r#"{"ok":false,"error":"Not found"}"#).await;
+        }
+    }
     Ok(())
 }
 

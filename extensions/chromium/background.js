@@ -163,7 +163,7 @@ async function sendToNativeHost(payload) {
         if (err) {
           resolve({
             ok: false,
-            error: "Run START-ZENTRA.bat first so Zentra can receive downloads.",
+            error: "Open Zentra app first so it can receive downloads.",
           });
           return;
         }

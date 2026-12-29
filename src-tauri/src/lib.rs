@@ -638,6 +638,7 @@ pub fn run() {
                 tray_status: tray_status.clone(),
             });
             bridge::spawn_bridge_server(app.handle().clone());
+            bridge::spawn_http_bridge_server(app.handle().clone());
 
             // System tray: keep Zentra running quietly in the background
             let show_item = MenuItem::with_id(app, "show", "Open Zentra", true, None::<&str>)?;

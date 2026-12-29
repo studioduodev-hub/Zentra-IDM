@@ -162,7 +162,7 @@
                 window.setTimeout(closeMenu, 500);
               } else {
                 status.className = "zt-dd-foot err";
-                status.textContent = (res && res.error) || "Run START-ZENTRA.bat first";
+                status.textContent = (res && res.error) || "Open Zentra app first";
               }
             }
           );

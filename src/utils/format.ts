@@ -236,58 +236,6 @@ export const CATEGORY_LABELS: Record<DownloadCategory, string> = {
   others: "Others",
 };
 
-export interface SampleTestFile {
-  id: string;
-  label: string;
-  sizeLabel: string;
-  url: string;
-  filename: string;
-  category: DownloadCategory;
-}
-
-/**
- * Verified safe, public, direct test download samples (no copyrighted content,
- * no scary audio clips!).
- */
-export const SAFE_TEST_DOWNLOADS: SampleTestFile[] = [
-  {
-    id: "test-img",
-    label: "Test Image",
-    sizeLabel: "8 KB PNG",
-    url: "https://httpbin.org/image/png",
-    filename: "zentra-sample-photo.png",
-    category: "pictures",
-  },
-  {
-    id: "test-pdf",
-    label: "Test PDF",
-    sizeLabel: "13 KB PDF",
-    url: "https://www.w3.org/WAI/ER/tests/xhtml/testfiles/resources/pdf/dummy.pdf",
-    filename: "zentra-sample-doc.pdf",
-    category: "documents",
-  },
-  {
-    id: "test-video",
-    label: "Test Video",
-    sizeLabel: "1.1 MB MP4",
-    url: "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.mp4",
-    filename: "zentra-flower-sample.mp4",
-    category: "videos",
-  },
-  {
-    id: "test-25mb",
-    label: "Test Binary",
-    sizeLabel: "2.5 MB BIN",
-    url: "https://speed.cloudflare.com/__down?bytes=2621440",
-    filename: "zentra-speedtest-2.5mb.bin",
-    category: "others",
-  },
-];
-
-/**
- * Distinguishes site permission / sign-in / DRM blocks from genuine network errors
- * so the UI can show a calm, honest notice instead of a scary red "MEDIA_FAILED" box.
- */
 export function isPermissionBlockedError(
   errorCode?: string | null,
   errorMessage?: string | null

@@ -28,7 +28,6 @@ import type {
 } from "../types/download";
 import {
   CATEGORY_LABELS,
-  SAFE_TEST_DOWNLOADS,
   detectCategoryFromFilename,
   detectCategoryFromMime,
   detectCategoryFromUrl,
@@ -534,30 +533,6 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
               <div className="mt-2 flex items-start gap-2 rounded-lg border border-semantic-danger/30 bg-semantic-danger-muted px-3 py-2 text-xs text-semantic-danger">
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
                 <span>{formatFriendlyError(probe.error, false)}</span>
-              </div>
-            )}
-
-            {/* Quick safe sample buttons */}
-            {!mediaDetected && (
-              <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-ink-3">Quick test:</span>
-                {SAFE_TEST_DOWNLOADS.map((sample) => (
-                  <button
-                    key={sample.id}
-                    type="button"
-                    onClick={() => {
-                      setUrl(sample.url);
-                      setFilename(sample.filename);
-                      setCategory(sample.category);
-                      setProbe(null);
-                      setMediaInfo(null);
-                    }}
-                    className="rounded-md border border-line-strong bg-base px-2 py-1 text-[11px] text-ink-2 transition-colors hover:border-accent-line hover:bg-accent-muted hover:text-accent-ink"
-                  >
-                    {sample.label}{" "}
-                    <span className="font-mono text-ink-3">({sample.sizeLabel})</span>
-                  </button>
-                ))}
               </div>
             )}
           </div>

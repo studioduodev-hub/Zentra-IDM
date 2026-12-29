@@ -411,7 +411,7 @@ export const DownloadDetailsDrawer: React.FC<DownloadDetailsDrawerProps> = ({
             <div className="grid grid-cols-2 gap-2.5">
               <div className="rounded-lg border border-line bg-sidebar p-2.5">
                 <div className="text-[11px] text-ink-3">Active</div>
-                <div className="mt-0.5 font-mono text-base font-medium tabular-nums text-accent-ink">
+                <div className={`mt-0.5 font-mono text-base font-medium tabular-nums ${counts.active > 0 ? "text-accent-ink" : "text-ink"}`}>
                   {counts.active}
                 </div>
               </div>
