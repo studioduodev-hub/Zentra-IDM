@@ -213,7 +213,7 @@ chrome.runtime.onInstalled.addListener(() => {
     chrome.contextMenus.create({
       id: CONTEXT_MENU_ID,
       title: "Download with Zentra",
-      contexts: ["link", "video", "audio", "page"],
+      contexts: ["link", "image", "video", "audio", "page"],
     });
   });
   chrome.storage.local.get(
@@ -232,6 +232,13 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== CONTEXT_MENU_ID) return;
+  if (info.mediaType === "image" && info.srcUrl && isSafeHttpUrl(info.srcUrl)) {
+    const parsed = new URL(info.srcUrl);
+    const rawName = (parsed.pathname.split("/").pop() || "image.jpg").split("?")[0];
+    const hasExt = /\.(jpg|jpeg|png|webp|gif|bmp|svg|heic)$/i.test(rawName);
+    await handoffUrl(info.srcUrl, hasExt ? rawName : `${rawName || "image"}.jpg`);
+    return;
+  }
   if (info.linkUrl && isSafeHttpUrl(info.linkUrl)) {
     await handoffUrl(info.linkUrl);
     return;
@@ -272,8 +279,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 // Cancels browser built-in download ONLY when Zentra accepts the handoff.
 const interceptedDownloadIds = new Set();
 
-chrome.downloads.onCreated.addListener(async (downloadItem) => {
-  if (interceptedDownloadIds.has(downloadItem.id)) return;
+async function tryInterceptBrowserDownload(downloadItem) {
+  if (!downloadItem || interceptedDownloadIds.has(downloadItem.id)) return;
   const prefs = await getPrefs();
   if (!prefs.autoCapture) {
     await savePrefs({ lastError: "Auto-capture is turned OFF in extension popup." });
@@ -291,7 +298,16 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
   }
 
   interceptedDownloadIds.add(downloadItem.id);
-  const rawName = downloadItem.filename ? String(downloadItem.filename).split(/[/\\]/).pop() : "";
+  let rawName = downloadItem.filename ? String(downloadItem.filename).split(/[/\\]/).pop() : "";
+  const ext = detectExtFromItem(url, rawName, downloadItem.mime);
+  if (!rawName) {
+    try {
+      rawName = new URL(url).pathname.split("/").pop() || "";
+    } catch {}
+  }
+  if (!rawName) rawName = ext ? `download.${ext}` : "download.bin";
+  else if (ext && !rawName.includes(".")) rawName = `${rawName}.${ext}`;
+
   const result = await sendToLocalServer("/api/bridge/request", {
     url,
     filename: rawName,
@@ -306,12 +322,22 @@ chrome.downloads.onCreated.addListener(async (downloadItem) => {
     chrome.downloads.cancel(downloadItem.id, () => {
       chrome.downloads.erase({ id: downloadItem.id });
     });
-    focusZentraTab();
   } else {
     interceptedDownloadIds.delete(downloadItem.id);
     await savePrefs({ lastStatus: "Zentra engine offline", lastError: result.error });
   }
+}
+
+chrome.downloads.onCreated.addListener((downloadItem) => {
+  void tryInterceptBrowserDownload(downloadItem);
 });
+
+// Edge/Chrome often fills `filename` & `finalUrl` here (especially for images like download.jpg)
+if (chrome.downloads.onDeterminingFilename) {
+  chrome.downloads.onDeterminingFilename.addListener((downloadItem) => {
+    void tryInterceptBrowserDownload(downloadItem);
+  });
+}
 
 // Messages from popup UI
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {

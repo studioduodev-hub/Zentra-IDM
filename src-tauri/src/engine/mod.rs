@@ -35,6 +35,10 @@ use tokio::sync::{watch, Mutex, RwLock};
 const MAX_REDIRECTS: usize = 8;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(200);
 const MIN_SEGMENTED_BYTES: u64 = 1024 * 1024; // 1 MB threshold before splitting into chunks
+/// How long to wait without receiving any bytes before treating the connection as stalled.
+const STALL_TIMEOUT_SECS: u64 = 15;
+/// Total patient reconnect window before cleanly pausing with resumable state.
+const RECONNECT_GRACE_SECS: u64 = 15;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlSignal {
@@ -148,7 +152,7 @@ impl DownloadEngine {
         let client = Client::builder()
             .user_agent(format!("Zentra/{}", env!("CARGO_PKG_VERSION")))
             .redirect(policy)
-            .connect_timeout(Duration::from_secs(20))
+            .connect_timeout(Duration::from_secs(12))
             .build()
             .map_err(|e| format!("Failed to initialize HTTP client: {e}"))?;
 
@@ -328,7 +332,15 @@ impl DownloadEngine {
 
         tokio::spawn(async move {
             let mut attempt = 0u32;
+            let mut offline_since: Option<Instant> = None;
             let final_outcome = loop {
+                let bytes_before = db
+                    .get_download(&id)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.downloaded_bytes)
+                    .unwrap_or(0);
+
                 let res = run_download_coordinator(
                     &app,
                     &db,
@@ -343,20 +355,42 @@ impl DownloadEngine {
 
                 match res {
                     Ok(()) => break Ok(()),
-                    Err((code, _msg, retryable)) if retryable && attempt < cfg.max_retries => {
+                    Err((code, _msg, retryable)) if retryable => {
+                        let bytes_after = db
+                            .get_download(&id)
+                            .ok()
+                            .flatten()
+                            .map(|r| r.downloaded_bytes)
+                            .unwrap_or(bytes_before);
+                        // Reset the 15s offline grace timer whenever fresh bytes arrived!
+                        if bytes_after > bytes_before {
+                            offline_since = None;
+                        }
+                        let started = *offline_since.get_or_insert_with(Instant::now);
+                        if started.elapsed() >= Duration::from_secs(RECONNECT_GRACE_SECS) {
+                            break Err((
+                                "OFFLINE_RETRY".to_string(),
+                                "Connection paused — internet was offline for 15s. Click Resume to continue from where it stopped.".to_string(),
+                                true,
+                            ));
+                        }
                         attempt += 1;
-                        let backoff_secs = (1u64 << attempt.min(4)).min(16);
+                        let wait_secs = 2u64;
                         db.log_event(
                             Some(&id),
                             "retry",
-                            &format!("Transient error ({code}); retrying in {backoff_secs}s (attempt {attempt}/{})", cfg.max_retries),
+                            &format!(
+                                "Connection hiccup ({code}); waiting to resume ({}/{}s)…",
+                                started.elapsed().as_secs(),
+                                RECONNECT_GRACE_SECS
+                            ),
                         );
-                        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+                        tokio::time::sleep(Duration::from_secs(wait_secs)).await;
                         if matches!(*rx.borrow(), ControlSignal::Pause | ControlSignal::Cancel) {
                             break Ok(());
                         }
                     }
-                    Err((code, msg, _)) => break Err((code, msg)),
+                    Err((code, msg, _)) => break Err((code, msg, false)),
                 }
             };
 
@@ -365,9 +399,15 @@ impl DownloadEngine {
                 map.remove(&id);
             }
 
-            if let Err((code, msg)) = final_outcome {
-                let _ = db.update_status(&id, "failed", Some(&code), Some(&msg));
-                db.log_event(Some(&id), "failed", &msg);
+            if let Err((code, msg, soft_pause)) = final_outcome {
+                if soft_pause {
+                    // Keep exact progress & segments safely on disk as a clean resumable Pause.
+                    let _ = db.update_status(&id, "paused", Some(&code), Some(&msg));
+                    db.log_event(Some(&id), "paused", &msg);
+                } else {
+                    let _ = db.update_status(&id, "failed", Some(&code), Some(&msg));
+                    db.log_event(Some(&id), "failed", &msg);
+                }
                 emit_updated(&app, &db, &id);
             }
         });
@@ -519,7 +559,6 @@ async fn run_segmented_download(
         let etag = record.etag.clone();
         let last_mod = record.last_modified.clone();
         let speed_limit = cfg.global_speed_limit_kbps;
-        let timeout_sec = cfg.request_timeout_sec;
         let dl_id = record.id.clone();
         let mut rx_c = control_rx.clone();
 
@@ -537,9 +576,9 @@ async fn run_segmented_download(
             }
 
             let req_start = seg.start_byte + local_dl;
+            // No whole-file timeout — large files may take minutes/hours as long as bytes flow.
             let mut req = client_c
                 .get(url_c)
-                .timeout(Duration::from_secs(timeout_sec.max(30)))
                 .header(RANGE, format!("bytes={req_start}-{}", seg.end_byte));
 
             if let Some(tag) = etag.as_deref() {
@@ -548,9 +587,15 @@ async fn run_segmented_download(
                 req = req.header(IF_RANGE, lm);
             }
 
-            let resp = req.send().await.map_err(|e| {
-                ("NETWORK_ERROR".to_string(), format!("Segment connection failed: {e}"), true)
-            })?;
+            let resp = match tokio::time::timeout(Duration::from_secs(STALL_TIMEOUT_SECS), req.send()).await {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    return Err(("NETWORK_ERROR".to_string(), format!("Segment connection failed: {e}"), true));
+                }
+                Err(_) => {
+                    return Err(("STALL_TIMEOUT".to_string(), "Connection stalled for 15 seconds.".to_string(), true));
+                }
+            };
 
             if resp.status() != StatusCode::PARTIAL_CONTENT {
                 let code = resp.status().as_u16();
@@ -599,9 +644,9 @@ async fn run_segmented_download(
                             }
                         }
                     }
-                    next = stream.next() => {
+                    next = tokio::time::timeout(Duration::from_secs(STALL_TIMEOUT_SECS), stream.next()) => {
                         match next {
-                            Some(Ok(chunk)) => {
+                            Ok(Some(Ok(chunk))) => {
                                 let bytes_left = expected_len.saturating_sub(local_dl);
                                 if bytes_left == 0 {
                                     break;
@@ -622,12 +667,17 @@ async fn run_segmented_download(
                                     last_db_sync = Instant::now();
                                 }
                             }
-                            Some(Err(e)) => {
+                            Ok(Some(Err(e))) => {
                                 let _ = file.flush().await;
                                 let _ = db_c.update_segment_progress(seg.id, local_dl, "paused");
                                 return Err(("STREAM_ERROR".to_string(), format!("Chunk interrupted: {e}"), true));
                             }
-                            None => break,
+                            Err(_) => {
+                                let _ = file.flush().await;
+                                let _ = db_c.update_segment_progress(seg.id, local_dl, "paused");
+                                return Err(("STALL_TIMEOUT".to_string(), "No data received for 15s.".to_string(), true));
+                            }
+                            Ok(None) => break,
                         }
                     }
                 }
@@ -806,9 +856,8 @@ async fn run_single_stream(
         0
     };
 
-    let mut req = client
-        .get(parsed.clone())
-        .timeout(Duration::from_secs(cfg.request_timeout_sec.max(30)));
+    // No whole-file timeout — use per-chunk 15s stall timeout instead so large files never abort at 30s.
+    let mut req = client.get(parsed.clone());
     let attempting_resume = resume && existing_bytes > 0 && record.accepts_ranges;
     if attempting_resume {
         req = req.header(RANGE, format!("bytes={existing_bytes}-"));
@@ -822,10 +871,15 @@ async fn run_single_stream(
     let _ = db.update_status(&record.id, "downloading", None, None);
     emit_updated(app, db, &record.id);
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| ("NETWORK_ERROR".to_string(), format!("Connection failed: {e}"), true))?;
+    let resp = match tokio::time::timeout(Duration::from_secs(STALL_TIMEOUT_SECS), req.send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            return Err(("NETWORK_ERROR".to_string(), format!("Connection failed: {e}"), true));
+        }
+        Err(_) => {
+            return Err(("STALL_TIMEOUT".to_string(), "Connection stalled for 15 seconds.".to_string(), true));
+        }
+    };
 
     let status = resp.status();
     if status == StatusCode::RANGE_NOT_SATISFIABLE {
@@ -953,9 +1007,9 @@ async fn run_single_stream(
                     }
                 }
             }
-            next = stream.next() => {
+            next = tokio::time::timeout(Duration::from_secs(STALL_TIMEOUT_SECS), stream.next()) => {
                 match next {
-                    Some(Ok(chunk)) => {
+                    Ok(Some(Ok(chunk))) => {
                         file.write_all(&chunk).await.map_err(|e| {
                             ("IO_ERROR".to_string(), format!("Disk write failed: {e}"), false)
                         })?;
@@ -985,7 +1039,7 @@ async fn run_single_stream(
                             last_emit = Instant::now();
                         }
                     }
-                    Some(Err(e)) => {
+                    Ok(Some(Err(e))) => {
                         let _ = file.flush().await;
                         let _ = db.update_progress(&record.id, downloaded, total_bytes, "paused");
                         return Err((
@@ -994,7 +1048,16 @@ async fn run_single_stream(
                             true,
                         ));
                     }
-                    None => break,
+                    Err(_) => {
+                        let _ = file.flush().await;
+                        let _ = db.update_progress(&record.id, downloaded, total_bytes, "paused");
+                        return Err((
+                            "STALL_TIMEOUT".to_string(),
+                            "No data received for 15s.".to_string(),
+                            true,
+                        ));
+                    }
+                    Ok(None) => break,
                 }
             }
         }

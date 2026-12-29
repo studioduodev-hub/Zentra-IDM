@@ -3,6 +3,7 @@ pub mod engine;
 pub mod security;
 pub mod storage;
 
+use chrono::TimeZone;
 use engine::media::{self, MediaInfoResult, MediaToolsStatus};
 use engine::{ControlSignal, DownloadEngine, EngineConfig, ProbeResult};
 use serde::{Deserialize, Serialize};
@@ -166,6 +167,7 @@ pub struct StartDownloadRequest {
     pub category: String,
     pub start_paused: bool,
     pub smart_sort: Option<bool>,
+    pub scheduled_at: Option<String>,
     pub total_bytes: Option<u64>,
     pub accepts_ranges: bool,
     pub etag: Option<String>,
@@ -380,10 +382,40 @@ pub async fn queue_direct_download_internal(
     let temp_path = format!("{}.zentra.part", final_dest.to_string_lossy());
 
     let now = chrono::Utc::now().to_rfc3339();
+    let parsed_schedule = request
+        .scheduled_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .map(|dt| dt.with_timezone(&chrono::Utc))
+                .ok()
+                .or_else(|| {
+                    chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M")
+                        .ok()
+                        .and_then(|naive| {
+                            chrono::Local
+                                .from_local_datetime(&naive)
+                                .single()
+                                .map(|dt| dt.with_timezone(&chrono::Utc))
+                        })
+                })
+        });
+    let is_future_schedule = parsed_schedule
+        .map(|dt| dt > chrono::Utc::now())
+        .unwrap_or(false);
     let status = if request.start_paused {
         "paused".to_string()
+    } else if is_future_schedule {
+        "scheduled".to_string()
     } else {
         "queued".to_string()
+    };
+    let scheduled_at = if is_future_schedule {
+        parsed_schedule.map(|dt| dt.to_rfc3339())
+    } else {
+        None
     };
 
     let record = DownloadRecord {
@@ -404,7 +436,7 @@ pub async fn queue_direct_download_internal(
         content_type: request.content_type,
         priority: "normal".to_string(),
         queue_position: 999,
-        scheduled_at: None,
+        scheduled_at,
         error_code: None,
         error_message: None,
         deleted_at: None,
@@ -413,10 +445,18 @@ pub async fn queue_direct_download_internal(
     };
 
     state.db.insert_download(&record)?;
-    state.db.log_event(Some(&record.id), "added", "Download added.");
+    state.db.log_event(
+        Some(&record.id),
+        "added",
+        if is_future_schedule {
+            "Download scheduled by user."
+        } else {
+            "Download added."
+        },
+    );
     engine::emit_updated(app, &state.db, &record.id);
 
-    if !request.start_paused {
+    if !request.start_paused && !is_future_schedule {
         state
             .engine
             .spawn_download(app.clone(), state.db.clone(), record.clone(), false)
@@ -1030,10 +1070,13 @@ pub fn run() {
             bridge::spawn_bridge_server(app.handle().clone());
             bridge::spawn_http_bridge_server(app.handle().clone());
 
-            // Launch quietly straight into System Tray when started at OS login.
-            if std::env::args().any(|a| a == "--background") {
-                if let Some(window) = app.get_webview_window("main") {
+            // Launch 100% silently in System Tray when started at OS login (`visible: false` prevents any flash).
+            if let Some(window) = app.get_webview_window("main") {
+                if std::env::args().any(|a| a == "--background") {
                     let _ = window.hide();
+                } else {
+                    let _ = window.show();
+                    let _ = window.set_focus();
                 }
             }
 
@@ -1075,6 +1118,40 @@ pub fn run() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
             let _tray = tray_builder.build(app)?;
+
+            // Background scheduler: auto-start downloads when their scheduled time arrives.
+            let sched_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    let state = sched_handle.state::<AppState>();
+                    let list = match state.db.list_downloads() {
+                        Ok(l) => l,
+                        Err(_) => continue,
+                    };
+                    let now_utc = chrono::Utc::now();
+                    for rec in list {
+                        if rec.status != "scheduled" || rec.deleted_at.is_some() {
+                            continue;
+                        }
+                        let due = rec
+                            .scheduled_at
+                            .as_deref()
+                            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                            .map(|dt| dt.with_timezone(&chrono::Utc) <= now_utc)
+                            .unwrap_or(false);
+                        if due {
+                            let _ = state.db.update_status(&rec.id, "queued", None, None);
+                            state.db.log_event(Some(&rec.id), "scheduled", "Scheduled start time reached.");
+                            engine::emit_updated(&sched_handle, &state.db, &rec.id);
+                            let _ = state
+                                .engine
+                                .spawn_download(sched_handle.clone(), state.db.clone(), rec, false)
+                                .await;
+                        }
+                    }
+                }
+            });
 
             // Gentle 2-frame bounce animation for D4 only while downloading
             let anim_handle = app.handle().clone();

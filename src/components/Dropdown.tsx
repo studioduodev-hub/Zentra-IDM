@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Check, ChevronDown, type LucideIcon } from "lucide-react";
 
 export interface MenuDropdownItem {
@@ -161,16 +162,54 @@ export function CustomSelect<T extends string>({
 }: CustomSelectProps<T>) {
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [coords, setCoords] = useState<{
+    left: number;
+    width: number;
+    top?: number;
+    bottom?: number;
+    maxHeight: number;
+  } | null>(null);
+
+  useLayoutEffect(() => {
+    if (!open || !containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    const spaceBelow = window.innerHeight - rect.bottom - 14;
+    const spaceAbove = rect.top - 14;
+    const openUp = spaceBelow < 220 && spaceAbove > spaceBelow;
+    if (openUp) {
+      setCoords({
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - Math.max(rect.width, 160) - 8)),
+        width: Math.max(rect.width, 150),
+        bottom: window.innerHeight - rect.top + 6,
+        maxHeight: Math.min(260, Math.max(120, spaceAbove)),
+      });
+    } else {
+      setCoords({
+        left: Math.max(8, Math.min(rect.left, window.innerWidth - Math.max(rect.width, 160) - 8)),
+        width: Math.max(rect.width, 150),
+        top: rect.bottom + 6,
+        maxHeight: Math.min(260, Math.max(120, spaceBelow)),
+      });
+    }
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
     const onPointerDown = (e: MouseEvent) => {
-      if (!containerRef.current?.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        !containerRef.current?.contains(target) &&
+        !menuRef.current?.contains(target)
+      ) {
         setOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        setOpen(false);
+      }
     };
     document.addEventListener("mousedown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
@@ -208,45 +247,56 @@ export function CustomSelect<T extends string>({
         />
       </button>
 
-      {open && (
-        <div
-          role="listbox"
-          className="anim-dropdown absolute left-0 right-0 top-[calc(100%+6px)] z-50 max-h-60 min-w-[140px] overflow-y-auto rounded-xl border border-line-strong bg-card p-1 shadow-menu"
-        >
-          {options.map((option) => {
-            const selected = option.value === value;
-            return (
-              <button
-                key={option.value}
-                type="button"
-                role="option"
-                aria-selected={selected}
-                onClick={() => {
-                  onChange(option.value);
-                  setOpen(false);
-                }}
-                className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
-                  selected
-                    ? "bg-accent-muted text-accent-ink"
-                    : "text-ink-2 hover:bg-raised hover:text-ink"
-                }`}
-              >
-                <div className="min-w-0">
-                  <div className="truncate font-medium">{option.label}</div>
-                  {option.description && (
-                    <div className="mt-0.5 truncate text-[11px] text-ink-3">
-                      {option.description}
-                    </div>
+      {open &&
+        coords &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="listbox"
+            style={{
+              left: coords.left,
+              width: coords.width,
+              top: coords.top,
+              bottom: coords.bottom,
+              maxHeight: coords.maxHeight,
+            }}
+            className="anim-dropdown fixed z-[110] overflow-y-auto rounded-xl border border-line-strong bg-card p-1 shadow-modal"
+          >
+            {options.map((option) => {
+              const selected = option.value === value;
+              return (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="option"
+                  aria-selected={selected}
+                  onClick={() => {
+                    onChange(option.value);
+                    setOpen(false);
+                  }}
+                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs transition-colors ${
+                    selected
+                      ? "bg-accent-muted text-accent-ink"
+                      : "text-ink-2 hover:bg-raised hover:text-ink"
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <div className="truncate font-medium">{option.label}</div>
+                    {option.description && (
+                      <div className="mt-0.5 truncate text-[11px] text-ink-3">
+                        {option.description}
+                      </div>
+                    )}
+                  </div>
+                  {selected && (
+                    <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
                   )}
-                </div>
-                {selected && (
-                  <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
-                )}
-              </button>
-            );
-          })}
-        </div>
-      )}
+                </button>
+              );
+            })}
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

@@ -174,6 +174,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [detailId, setDetailId] = useState<string | null>(null);
+  const [propertiesItemId, setPropertiesItemId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     item: DownloadItem;
     x: number;
@@ -263,7 +264,7 @@ export default function App() {
     if (focusId !== undefined) setDetailId(focusId);
   };
 
-  // Global keyboard shortcuts (Ctrl+B / Ctrl+K / Ctrl+N / Ctrl+,)
+  // Global keyboard shortcuts (Ctrl+B / Ctrl+K / Ctrl+N / Ctrl+, / F2)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "b") {
@@ -279,11 +280,16 @@ export default function App() {
       } else if ((e.ctrlKey || e.metaKey) && e.key === ",") {
         e.preventDefault();
         setSettingsOpen((prev) => !prev);
+      } else if (e.key === "F2" && detailId) {
+        e.preventDefault();
+        setPropertiesItemId(detailId);
+      } else if (e.key === "Escape" && propertiesItemId) {
+        setPropertiesItemId(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [settings.sidebarOpen]);
+  }, [settings.sidebarOpen, detailId, propertiesItemId]);
 
   // Connect to REAL backend: Tauri 2 Rust engine OR local real Node.js engine (127.0.0.1:49322)
   useEffect(() => {
@@ -1168,22 +1174,127 @@ export default function App() {
     }
   };
 
+  const buildStatsFromDownloads = (items: DownloadItem[]): DownloadStatsReport => {
+    const now = new Date();
+    const todayKey = now.toISOString().slice(0, 10);
+    const weekCutoff = now.getTime() - 7 * 86400_000;
+    const monthCutoff = now.getTime() - 30 * 86400_000;
+
+    const dailyMap = new Map<string, { bytes: number; files: number }>();
+    for (let i = 29; i >= 0; i--) {
+      const d = new Date(now.getTime() - i * 86400_000).toISOString().slice(0, 10);
+      dailyMap.set(d, { bytes: 0, files: 0 });
+    }
+
+    const hostMap = new Map<string, { bytes: number; files: number }>();
+    const catMap = new Map<string, { bytes: number; files: number }>();
+
+    let todayBytes = 0;
+    let todayFiles = 0;
+    let weekBytes = 0;
+    let weekFiles = 0;
+    let monthBytes = 0;
+    let monthFiles = 0;
+    let allTimeBytes = 0;
+    let allTimeFiles = 0;
+
+    const completedItems = items.filter((d) => d.status === "completed");
+    for (const d of completedItems) {
+      const bytes = d.totalBytes ?? d.downloadedBytes ?? 0;
+      const ts = new Date(d.updatedAt || d.createdAt);
+      const ms = Number.isNaN(ts.getTime()) ? now.getTime() : ts.getTime();
+      const dayKey = new Date(ms).toISOString().slice(0, 10);
+
+      allTimeBytes += bytes;
+      allTimeFiles += 1;
+      if (dayKey === todayKey) {
+        todayBytes += bytes;
+        todayFiles += 1;
+      }
+      if (ms >= weekCutoff) {
+        weekBytes += bytes;
+        weekFiles += 1;
+      }
+      if (ms >= monthCutoff) {
+        monthBytes += bytes;
+        monthFiles += 1;
+      }
+      const dm = dailyMap.get(dayKey);
+      if (dm) {
+        dm.bytes += bytes;
+        dm.files += 1;
+      }
+      const h = d.host || "unknown";
+      const hm = hostMap.get(h) || { bytes: 0, files: 0 };
+      hm.bytes += bytes;
+      hm.files += 1;
+      hostMap.set(h, hm);
+
+      const cm = catMap.get(d.category) || { bytes: 0, files: 0 };
+      cm.bytes += bytes;
+      cm.files += 1;
+      catMap.set(d.category, cm);
+    }
+
+    return {
+      todayBytes,
+      todayFiles,
+      weekBytes,
+      weekFiles,
+      monthBytes,
+      monthFiles,
+      allTimeBytes,
+      allTimeFiles,
+      daily30: Array.from(dailyMap.entries()).map(([date, v]) => ({
+        date,
+        bytes: v.bytes,
+        files: v.files,
+      })),
+      topSites: Array.from(hostMap.entries())
+        .map(([host, v]) => ({ host, bytes: v.bytes, files: v.files }))
+        .sort((a, b) => b.bytes - a.bytes)
+        .slice(0, 8),
+      byCategory: Array.from(catMap.entries())
+        .map(([category, v]) => ({ category, bytes: v.bytes, files: v.files }))
+        .sort((a, b) => b.bytes - a.bytes),
+      recentHistory: completedItems
+        .sort((a, b) => (b.updatedAt || "").localeCompare(a.updatedAt || ""))
+        .slice(0, 25)
+        .map((d) => ({
+          id: d.id,
+          filename: d.safeFilename,
+          host: d.host,
+          category: d.category,
+          bytes: d.totalBytes ?? d.downloadedBytes ?? 0,
+          completedAt: d.updatedAt || d.createdAt,
+        })),
+    };
+  };
+
   const refreshStats = async () => {
-    if (backendMode !== "local-server") return;
     setStatsLoading(true);
     try {
-      const report = await apiGetStats(backendMode);
-      if (report) setStats(report);
+      if (backendMode === "local-server") {
+        const report = await apiGetStats(backendMode);
+        if (report) {
+          setStats(report);
+          return;
+        }
+      }
+      if (backendMode === "tauri") {
+        const latest = await apiListDownloads(backendMode).catch(() => downloads);
+        setStats(buildStatsFromDownloads(latest));
+      }
     } finally {
       setStatsLoading(false);
     }
   };
 
   useEffect(() => {
-    if (settingsOpen && backendMode === "local-server") {
+    if (settingsOpen && backendMode !== "none") {
       void refreshStats();
     }
-  }, [settingsOpen, backendMode]);
+  }, [settingsOpen, backendMode, downloads.length]);
 
   const handleRequestResetStats = () => {
     setConfirmAction({
@@ -2084,11 +2195,26 @@ export default function App() {
                               </div>
                             ) : item.status === "paused" ? (
                               <div className="space-y-1.5">
-                                <div className="flex items-center justify-between text-xs">
-                                  <span className="inline-flex items-center gap-1 text-semantic-warn">
-                                    <Pause className="h-3 w-3" strokeWidth={1.5} />
-                                    Paused
-                                  </span>
+                                <div className="flex items-center justify-between gap-2 text-xs">
+                                  {item.errorCode === "OFFLINE_RETRY" ? (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void resumeIds([item.id]);
+                                      }}
+                                      className="inline-flex items-center gap-1 rounded-md border border-semantic-warn/35 bg-semantic-warn-muted px-2 py-0.5 text-[11px] font-medium text-semantic-warn transition-colors hover:bg-semantic-warn hover:text-white"
+                                      title="Internet was offline — click to resume right where it stopped"
+                                    >
+                                      <RotateCcw className="h-3 w-3" strokeWidth={1.8} />
+                                      Retry
+                                    </button>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 text-semantic-warn">
+                                      <Pause className="h-3 w-3" strokeWidth={1.5} />
+                                      Paused
+                                    </span>
+                                  )}
                                   <span className="font-mono tabular-nums text-ink-3">
                                     {progress}%
                                   </span>
@@ -2113,10 +2239,30 @@ export default function App() {
                                   Not allowed
                                 </button>
                               ) : (
-                                <span className="inline-flex items-center gap-1.5 text-xs text-semantic-danger">
-                                  <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.5} />
-                                  Failed · {item.errorCode ?? "Error"}
-                                </span>
+                                <div className="space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2 text-xs">
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void resumeIds([item.id]);
+                                      }}
+                                      className="inline-flex items-center gap-1 rounded-md border border-semantic-warn/35 bg-semantic-warn-muted px-2 py-0.5 text-[11px] font-medium text-semantic-warn transition-colors hover:bg-semantic-warn hover:text-white"
+                                      title={item.errorMessage || "Resume where download stopped"}
+                                    >
+                                      <RotateCcw className="h-3 w-3" strokeWidth={1.8} />
+                                      Paused · Retry
+                                    </button>
+                                    <span className="font-mono tabular-nums text-ink-3">
+                                      {progress}%
+                                    </span>
+                                  </div>
+                                  <SegmentedProgressBar
+                                    progress={progress}
+                                    status="paused"
+                                    segments={item.segments}
+                                  />
+                                </div>
                               )
                             ) : item.status === "queued" ? (
                               <span className="inline-flex items-center gap-1.5 text-xs text-ink-3">
@@ -2286,10 +2432,157 @@ export default function App() {
         onMoveCategory={handleCategoryChange}
         onMoveQueue={handleQueueMove}
         onCopyLink={handleCopyLink}
-        onShowDetails={(id) => setDetailId(id)}
+        onShowDetails={(id) => {
+          setDetailId(id);
+          setPropertiesItemId(id);
+        }}
         onDelete={(id) => handleRemoveIds([id], false)}
         onDeleteWithFiles={(id) => handleRemoveIds([id], true)}
       />
+
+      {/* On-demand Properties / Details modal (opened via right-click Details/Properties or F2) */}
+      {(() => {
+        const propItem = propertiesItemId
+          ? downloads.find((d) => d.id === propertiesItemId) ?? null
+          : null;
+        if (!propItem) return null;
+        const propPct =
+          propItem.status === "completed"
+            ? 100
+            : getProgressPercent(propItem.downloadedBytes, propItem.totalBytes);
+        return (
+          <div
+            className="anim-backdrop fixed inset-0 z-[82] flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Download details and properties"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) setPropertiesItemId(null);
+            }}
+          >
+            <div className="anim-modal w-full max-w-md overflow-hidden rounded-2xl border border-line-strong bg-card shadow-modal">
+              <div className="flex items-center justify-between border-b border-line bg-sidebar px-5 py-3.5">
+                <div className="min-w-0">
+                  <h2 className="truncate text-sm font-semibold text-ink">
+                    Download details
+                  </h2>
+                  <p className="truncate text-[11px] text-ink-3">{propItem.host}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPropertiesItemId(null)}
+                  aria-label="Close properties"
+                  className="rounded-lg p-1.5 text-ink-3 transition-colors hover:bg-raised hover:text-ink"
+                >
+                  <X className="h-4 w-4" strokeWidth={1.6} />
+                </button>
+              </div>
+
+              <div className="space-y-3.5 p-5 text-xs">
+                <div>
+                  <div className="mb-1 text-[11px] text-ink-3">File name</div>
+                  <div className="break-all rounded-lg border border-line bg-base px-3 py-2 font-medium text-ink">
+                    {propItem.safeFilename}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="capitalize text-ink-2">{propItem.status}</span>
+                    <span className="font-mono tabular-nums text-ink">
+                      {propPct}% · {formatBytes(propItem.downloadedBytes)} /{" "}
+                      {formatBytes(propItem.totalBytes)}
+                    </span>
+                  </div>
+                  <SegmentedProgressBar
+                    progress={propPct}
+                    status={propItem.status === "completed" ? "completed" : propItem.status === "paused" ? "paused" : "downloading"}
+                    segments={propItem.segments}
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="rounded-lg border border-line bg-base px-3 py-2">
+                    <div className="text-[10.5px] text-ink-3">Category</div>
+                    <div className="mt-0.5 font-medium text-ink">
+                      {CATEGORY_LABELS[propItem.category]}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-line bg-base px-3 py-2">
+                    <div className="text-[10.5px] text-ink-3">Resume support</div>
+                    <div className="mt-0.5 font-medium text-ink">
+                      {propItem.acceptsRanges ? "Yes (multi-chunk)" : "Single stream"}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-line bg-base px-3 py-2">
+                    <div className="text-[10.5px] text-ink-3">Folder</div>
+                    <div className="mt-0.5 truncate font-medium text-ink">
+                      {formatShortLocation(propItem.category, settings.autoCategorizeSubfolders)}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-line bg-base px-3 py-2">
+                    <div className="text-[10.5px] text-ink-3">Updated</div>
+                    <div className="mt-0.5 font-medium text-ink">
+                      {formatDateLabel(propItem.updatedAt)}
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-1 text-[11px] text-ink-3">Source URL</div>
+                  <div className="flex items-center gap-2 rounded-lg border border-line bg-base px-3 py-2">
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-2">
+                      {propItem.url}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyLink(propItem.url)}
+                      className="shrink-0 rounded-md border border-line-strong bg-card px-2 py-0.5 text-[10.5px] font-medium text-ink hover:bg-raised"
+                    >
+                      Copy
+                    </button>
+                  </div>
+                </div>
+
+                {propItem.errorMessage && (
+                  <div className="rounded-lg border border-semantic-warn/30 bg-semantic-warn-muted px-3 py-2 text-[11.5px] text-ink-2">
+                    {propItem.errorMessage}
+                  </div>
+                )}
+
+                <div className="flex items-center justify-end gap-2 border-t border-line pt-3">
+                  <button
+                    type="button"
+                    onClick={() => void handleOpenFolder(propItem.destination)}
+                    className="h-8 rounded-lg border border-line-strong bg-base px-3 font-medium text-ink hover:bg-raised"
+                  >
+                    Show in folder
+                  </button>
+                  {propItem.status !== "completed" && propItem.status !== "downloading" && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void resumeIds([propItem.id]);
+                        setPropertiesItemId(null);
+                      }}
+                      className="h-8 rounded-lg bg-accent px-3.5 font-medium text-accent-fg hover:bg-accent-hover"
+                    >
+                      Resume
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setPropertiesItemId(null)}
+                    className="h-8 rounded-lg border border-line-strong bg-card px-3 font-medium text-ink-2 hover:bg-raised"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       <AddDownloadModal
         isOpen={addModalOpen}

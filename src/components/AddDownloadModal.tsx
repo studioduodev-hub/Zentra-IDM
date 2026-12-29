@@ -17,6 +17,7 @@ import {
   type BackendMode,
 } from "../utils/backend";
 import { Checkbox } from "./Checkbox";
+import { DateTimePicker } from "./DateTimePicker";
 import { CustomSelect } from "./Dropdown";
 import type {
   DiskSpaceInfo,
@@ -830,12 +831,10 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
             </div>
 
             {scheduleEnabled && !startPaused && (
-              <input
-                type="datetime-local"
-                aria-label="Schedule date and time"
+              <DateTimePicker
                 value={scheduledLocal}
-                onChange={(e) => setScheduledLocal(e.target.value)}
-                className="h-8 rounded-lg border border-line-strong bg-base px-2.5 font-mono text-[11px] text-ink focus:border-accent focus:outline-none"
+                onChange={setScheduledLocal}
+                ariaLabel="Schedule date and time"
               />
             )}
           </div>
