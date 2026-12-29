@@ -426,6 +426,9 @@ export default function App() {
           });
         },
         onBridgeRequest: (req) => {
+          // In Tauri desktop mode, Rust opens the standalone floating `"popup"`
+          // window outside the main app — never show a duplicate dialog inside main!
+          if (detected.mode === "tauri") return;
           if (settingsRef.current.askEveryTime === false) {
             void handleConfirmBridgeStart(req, {
               editedFilename: req.filename,
@@ -1454,7 +1457,7 @@ export default function App() {
                             key={key}
                             type="button"
                             onClick={() => selectSidebarFilter(`cat:${key}`)}
-                            className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-left text-[12.5px] transition-colors ${
+                            className={`flex h-7 w-full items-center justify-between rounded-lg px-2.5 text-left text-[12px] transition-colors ${
                               isActive
                                 ? "bg-raised text-ink"
                                 : "text-ink-2 hover:bg-raised/50 hover:text-ink"
@@ -1478,7 +1481,7 @@ export default function App() {
               {/* Unfinished + nested Active / Queue / Schedules / Failed */}
               <div className="pt-1">
                 <div
-                  className={`flex h-9 w-full items-center justify-between rounded-xl px-2.5 text-[13px] transition-colors ${
+                  className={`flex h-8 w-full items-center justify-between rounded-xl px-2.5 text-[12.5px] transition-colors ${
                     activeView === "downloads" && sidebarFilter === "unfinished"
                       ? "bg-raised text-ink shadow-active"
                       : "text-ink-2 hover:bg-raised/60 hover:text-ink"
@@ -1531,7 +1534,7 @@ export default function App() {
                             key={filter}
                             type="button"
                             onClick={() => selectSidebarFilter(filter)}
-                            className={`flex h-8 w-full items-center justify-between rounded-lg px-2.5 text-left text-[12.5px] transition-colors ${
+                            className={`flex h-7 w-full items-center justify-between rounded-lg px-2.5 text-left text-[12px] transition-colors ${
                               isActive
                                 ? "bg-raised text-ink"
                                 : "text-ink-2 hover:bg-raised/50 hover:text-ink"
@@ -1565,7 +1568,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => selectSidebarFilter("completed")}
-                className={`flex h-9 w-full items-center justify-between rounded-xl px-2.5 text-[13px] transition-colors ${
+                className={`flex h-8 w-full items-center justify-between rounded-xl px-2.5 text-[12.5px] transition-colors ${
                   activeView === "downloads" && sidebarFilter === "completed"
                     ? "bg-raised text-ink shadow-active"
                     : "text-ink-2 hover:bg-raised/60 hover:text-ink"
@@ -1573,7 +1576,7 @@ export default function App() {
               >
                 <span className="flex items-center gap-2.5">
                   <CheckCircle2
-                    className={`h-[16px] w-[16px] shrink-0 ${
+                    className={`h-[15px] w-[15px] shrink-0 ${
                       activeView === "downloads" && sidebarFilter === "completed"
                         ? "text-accent"
                         : "text-ink-3"
@@ -1591,7 +1594,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => selectSidebarFilter("trash")}
-                className={`flex h-9 w-full items-center justify-between rounded-xl px-2.5 text-[13px] transition-colors ${
+                className={`flex h-8 w-full items-center justify-between rounded-xl px-2.5 text-[12.5px] transition-colors ${
                   activeView === "downloads" && sidebarFilter === "trash"
                     ? "bg-raised text-ink shadow-active"
                     : "text-ink-2 hover:bg-raised/60 hover:text-ink"
@@ -1599,7 +1602,7 @@ export default function App() {
               >
                 <span className="flex items-center gap-2.5">
                   <Trash2
-                    className={`h-[16px] w-[16px] shrink-0 ${
+                    className={`h-[15px] w-[15px] shrink-0 ${
                       activeView === "downloads" && sidebarFilter === "trash"
                         ? "text-semantic-danger"
                         : "text-ink-3"

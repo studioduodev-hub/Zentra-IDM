@@ -31,7 +31,7 @@ pub fn show_floating_popup(app: &AppHandle, payload: BridgeDownloadPopupPayload)
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
-        let _ = win.emit("bridge-download-request", payload);
+        let _ = app.emit_to("popup", "bridge-download-request", payload);
         return;
     }
 
@@ -97,7 +97,7 @@ pub fn show_complete_popup(app: &AppHandle, record: crate::storage::DownloadReco
         let _ = win.unminimize();
         let _ = win.show();
         let _ = win.set_focus();
-        let _ = win.emit("download-complete-popup", batch);
+        let _ = app.emit_to("done", "download-complete-popup", batch);
         return;
     }
 

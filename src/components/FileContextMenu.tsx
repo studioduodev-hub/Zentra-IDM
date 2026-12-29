@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowDown,
   ArrowUp,
+  ChevronLeft,
   ChevronRight,
   Copy,
   ExternalLink,
@@ -106,6 +107,9 @@ export const FileContextMenu: React.FC<FileContextMenuProps> = ({
 
   const isCompleted = item.status === "completed";
   const isDownloading = item.status === "downloading";
+  // Auto-flip category submenu to the LEFT (and upward near bottom) so it never clips off-screen
+  const flipSubmenuLeft = pos.left + 224 + 172 > window.innerWidth;
+  const flipSubmenuUp = pos.top + 280 > window.innerHeight;
 
   const Row = ({
     label,
@@ -209,14 +213,26 @@ export const FileContextMenu: React.FC<FileContextMenuProps> = ({
           className="flex w-full items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] font-medium text-ink transition-colors hover:bg-raised"
         >
           <span className="flex items-center gap-2.5">
-            <Tag className="h-3.5 w-3.5 text-ink-3" strokeWidth={1.6} />
+            {flipSubmenuLeft ? (
+              <ChevronLeft className="h-3.5 w-3.5 text-ink-3" strokeWidth={1.6} />
+            ) : (
+              <Tag className="h-3.5 w-3.5 text-ink-3" strokeWidth={1.6} />
+            )}
             <span>Move to category</span>
           </span>
-          <ChevronRight className="h-3.5 w-3.5 text-ink-3" strokeWidth={1.5} />
+          {flipSubmenuLeft ? (
+            <Tag className="h-3.5 w-3.5 text-ink-3" strokeWidth={1.6} />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 text-ink-3" strokeWidth={1.5} />
+          )}
         </button>
 
         {catOpen && (
-          <div className="anim-dropdown-left absolute left-[calc(100%+4px)] top-0 w-40 rounded-xl border border-line-strong bg-card p-1 shadow-modal">
+          <div
+            className={`anim-dropdown-left absolute z-[85] w-44 rounded-xl border border-line-strong bg-card p-1 shadow-modal ${
+              flipSubmenuLeft ? "right-[calc(100%+6px)]" : "left-[calc(100%+6px)]"
+            } ${flipSubmenuUp ? "bottom-0" : "top-0"}`}
+          >
             {CATEGORIES.map((cat) => (
               <button
                 key={cat}
