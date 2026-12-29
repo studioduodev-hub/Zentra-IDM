@@ -62,23 +62,16 @@
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
+  /* Hide ugly scrollbar lines while keeping smooth mouse/trackpad scrolling */
+  * {
+    scrollbar-width: none;
+    -ms-overflow-style: none;
+  }
+
   ::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
-  }
-
-  ::-webkit-scrollbar-track {
-    background: var(--zf-scrollbar-track);
-  }
-
-  ::-webkit-scrollbar-thumb {
-    background: var(--zf-scrollbar-thumb);
-    border-radius: 9999px;
-    border: 2px solid var(--zf-scrollbar-track);
-  }
-
-  ::-webkit-scrollbar-thumb:hover {
-    background: var(--zf-scrollbar-thumb-hover);
+    width: 0px;
+    height: 0px;
+    display: none;
   }
 
   :focus-visible {

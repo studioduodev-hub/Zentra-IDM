@@ -136,6 +136,50 @@ fn default_zentra_root() -> PathBuf {
         .join("Zentra")
 }
 
+/// Ensures we never try to create relative paths (like `Downloads/Zentra`) inside
+/// read-only `C:\Program Files\Zentra\`. Falls back safely to the user's Downloads dir.
+fn resolve_download_root(raw_folder: &str) -> PathBuf {
+    let trimmed = raw_folder.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("Downloads/Zentra")
+        || trimmed.eq_ignore_ascii_case(r"Downloads\Zentra")
+    {
+        return default_zentra_root();
+    }
+    let p = PathBuf::from(trimmed);
+    if !p.is_absolute() {
+        return default_zentra_root();
+    }
+    p
+}
+
+fn ensure_writable_target_dir(
+    raw_folder: &str,
+    category: &str,
+    smart_sort: bool,
+) -> Result<PathBuf, String> {
+    let preferred_root = resolve_download_root(raw_folder);
+    let preferred_target = security::resolve_smart_folder(&preferred_root, category, smart_sort);
+    if std::fs::create_dir_all(&preferred_target).is_ok() {
+        return Ok(preferred_target);
+    }
+
+    let fallback_root = default_zentra_root();
+    let fallback_smart = security::resolve_smart_folder(&fallback_root, category, smart_sort);
+    if std::fs::create_dir_all(&fallback_smart).is_ok() {
+        return Ok(fallback_smart);
+    }
+    if std::fs::create_dir_all(&fallback_root).is_ok() {
+        return Ok(fallback_root);
+    }
+    if let Some(dl) = dirs::download_dir() {
+        if std::fs::create_dir_all(&dl).is_ok() {
+            return Ok(dl);
+        }
+    }
+    Err("Could not create download folder. Please choose another folder in Settings.".to_string())
+}
+
 fn ensure_zentra_subfolders(root: &PathBuf) {
     let folders = [
         "Applications",
@@ -274,20 +318,13 @@ async fn start_download(
     let host = parsed.host_str().unwrap_or("unknown").to_string();
     let safe_name = security::sanitize_filename(&request.filename);
 
-    let root_dir = if request.folder.trim().is_empty() {
-        default_zentra_root()
-    } else {
-        PathBuf::from(request.folder.trim())
-    };
     let resolved_category = if request.category.trim().is_empty() {
         security::detect_category_from_filename(&safe_name).to_string()
     } else {
         request.category.trim().to_ascii_lowercase()
     };
     let smart_sort = request.smart_sort.unwrap_or(true);
-    let target_dir = security::resolve_smart_folder(&root_dir, &resolved_category, smart_sort);
-    std::fs::create_dir_all(&target_dir)
-        .map_err(|e| format!("Could not create target subfolder: {e}"))?;
+    let target_dir = ensure_writable_target_dir(&request.folder, &resolved_category, smart_sort)?;
 
     let safe_dest = security::resolve_safe_destination(&target_dir, &safe_name)
         .ok_or_else(|| "Invalid destination path.".to_string())?;
@@ -480,20 +517,13 @@ async fn start_media_download(
     let host = parsed.host_str().unwrap_or("unknown").to_string();
     let safe_name = security::sanitize_filename(&request.filename);
 
-    let root_dir = if request.folder.trim().is_empty() {
-        default_zentra_root()
-    } else {
-        PathBuf::from(request.folder.trim())
-    };
     let resolved_category = if request.category.trim().is_empty() {
         security::detect_category_from_filename(&safe_name).to_string()
     } else {
         request.category.trim().to_ascii_lowercase()
     };
     let smart_sort = request.smart_sort.unwrap_or(true);
-    let target_dir = security::resolve_smart_folder(&root_dir, &resolved_category, smart_sort);
-    std::fs::create_dir_all(&target_dir)
-        .map_err(|e| format!("Could not create target subfolder: {e}"))?;
+    let target_dir = ensure_writable_target_dir(&request.folder, &resolved_category, smart_sort)?;
 
     let safe_dest = security::resolve_safe_destination(&target_dir, &safe_name)
         .ok_or_else(|| "Invalid destination path.".to_string())?;

@@ -16,6 +16,9 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tauri::{AppHandle, Emitter};
 
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaToolsStatus {
@@ -42,6 +45,7 @@ pub struct MediaFormatOption {
 pub struct MediaInfoResult {
     pub valid: bool,
     pub title: Option<String>,
+    pub uploader: Option<String>,
     pub host: Option<String>,
     pub duration_sec: Option<f64>,
     pub formats: Vec<MediaFormatOption>,
@@ -50,16 +54,28 @@ pub struct MediaInfoResult {
 
 /// Checks whether `yt-dlp` and `ffmpeg` are available on the user's PATH.
 pub fn check_media_tools() -> MediaToolsStatus {
-    let ytdlp_version = std::process::Command::new("yt-dlp")
-        .arg("--version")
+    let mut ytdlp_cmd = std::process::Command::new("yt-dlp");
+    ytdlp_cmd.arg("--version");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        ytdlp_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let ytdlp_version = ytdlp_cmd
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let ffmpeg_version = std::process::Command::new("ffmpeg")
-        .arg("-version")
+    let mut ffmpeg_cmd = std::process::Command::new("ffmpeg");
+    ffmpeg_cmd.arg("-version");
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        ffmpeg_cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let ffmpeg_version = ffmpeg_cmd
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -121,6 +137,7 @@ pub async fn fetch_media_formats(raw_url: &str) -> MediaInfoResult {
             return MediaInfoResult {
                 valid: false,
                 title: None,
+                uploader: None,
                 host: None,
                 duration_sec: None,
                 formats: Vec::new(),
@@ -130,19 +147,22 @@ pub async fn fetch_media_formats(raw_url: &str) -> MediaInfoResult {
     };
 
     let host = parsed.host_str().map(|s| s.to_string());
-    let output = match Command::new("yt-dlp")
+    let mut probe_cmd = Command::new("yt-dlp");
+    probe_cmd
         .args(["-J", "--no-playlist", "--no-warnings", "--"])
         .arg(parsed.as_str())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-    {
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    probe_cmd.creation_flags(CREATE_NO_WINDOW);
+
+    let output = match probe_cmd.output().await {
         Ok(o) => o,
         Err(_) => {
             return MediaInfoResult {
                 valid: false,
                 title: None,
+                uploader: None,
                 host,
                 duration_sec: None,
                 formats: Vec::new(),
@@ -156,6 +176,7 @@ pub async fn fetch_media_formats(raw_url: &str) -> MediaInfoResult {
         return MediaInfoResult {
             valid: false,
             title: None,
+            uploader: None,
             host,
             duration_sec: None,
             formats: Vec::new(),
@@ -169,6 +190,7 @@ pub async fn fetch_media_formats(raw_url: &str) -> MediaInfoResult {
             return MediaInfoResult {
                 valid: false,
                 title: None,
+                uploader: None,
                 host,
                 duration_sec: None,
                 formats: Vec::new(),
@@ -177,10 +199,22 @@ pub async fn fetch_media_formats(raw_url: &str) -> MediaInfoResult {
         }
     };
 
-    let title = json
-        .get("title")
+    let uploader = json
+        .get("channel")
+        .or_else(|| json.get("uploader"))
         .and_then(|v| v.as_str())
-        .map(|s| security::sanitize_filename(s));
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let title = json.get("title").and_then(|v| v.as_str()).map(|s| {
+        let base = s.trim();
+        let combined = match &uploader {
+            Some(ch) if !base.to_lowercase().contains(&ch.to_lowercase()) => {
+                format!("{base} - {ch}")
+            }
+            _ => base.to_string(),
+        };
+        security::sanitize_filename(&combined)
+    });
     let duration_sec = json.get("duration").and_then(|v| v.as_f64());
 
     let mut formats = Vec::new();
@@ -231,6 +265,7 @@ pub async fn fetch_media_formats(raw_url: &str) -> MediaInfoResult {
     MediaInfoResult {
         valid: true,
         title,
+        uploader,
         host,
         duration_sec,
         formats,
@@ -308,6 +343,8 @@ pub async fn run_ytdlp_download(
         .arg(parsed.as_str())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
 
     let mut child = cmd
         .spawn()

@@ -23,6 +23,20 @@
     return window.location.pathname === "/watch" || window.location.pathname.startsWith("/shorts/");
   }
 
+  function getChannelName() {
+    const el =
+      document.querySelector("#owner #channel-name a") ||
+      document.querySelector("ytd-video-owner-renderer #channel-name yt-formatted-string a") ||
+      document.querySelector("ytd-channel-name a") ||
+      document.querySelector("span[itemprop='author'] link[itemprop='name']");
+    const raw = (el && (el.textContent || el.getAttribute("content"))) || "";
+    return String(raw)
+      .replace(/[<>:"/\\|?*]+/g, "_")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 60);
+  }
+
   function getVideoTitle() {
     const h1 =
       document.querySelector("h1.ytd-watch-metadata yt-formatted-string") ||
@@ -31,12 +45,17 @@
     const raw =
       (h1 && (h1.textContent || h1.getAttribute("content"))) ||
       document.title.replace(/^\(\d+\)\s*/, "").replace(/\s*-\s*YouTube$/i, "");
-    return String(raw || "youtube-video")
+    const title = String(raw || "youtube-video")
       .replace(/^\(\d+\)\s*/, "")
       .replace(/[<>:"/\\|?*]+/g, "_")
       .replace(/\s+/g, " ")
       .trim()
       .slice(0, 120);
+    const channel = getChannelName();
+    if (channel && !title.toLowerCase().includes(channel.toLowerCase())) {
+      return `${title} - ${channel}`.slice(0, 160);
+    }
+    return title;
   }
 
   function removeExisting() {

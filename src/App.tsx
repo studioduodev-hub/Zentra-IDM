@@ -326,11 +326,16 @@ export default function App() {
               typeof parsed.startWithSystem === "boolean"
                 ? parsed.startWithSystem
                 : DEFAULT_SETTINGS.startWithSystem;
+            const rawFolder = (parsed.defaultFolder || "").trim();
+            const isAbsoluteFolder =
+              /^[a-zA-Z]:[\\/]/.test(rawFolder) || rawFolder.startsWith("/");
             setSettings((prev) => ({
               ...prev,
               ...parsed,
               startWithSystem: wantsStartup,
-              defaultFolder: parsed.defaultFolder || info.defaultDownloadDir || prev.defaultFolder,
+              defaultFolder: isAbsoluteFolder
+                ? rawFolder
+                : info.defaultDownloadDir || prev.defaultFolder,
             }));
           } catch {
             // ignore
