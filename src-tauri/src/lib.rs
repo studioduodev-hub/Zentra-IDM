@@ -560,22 +560,140 @@ async fn update_engine_config(
     Ok(())
 }
 
+#[cfg(target_os = "windows")]
+const WIN_RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+#[cfg(target_os = "windows")]
+const WIN_APPROVED_KEY: &str =
+    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
+#[cfg(target_os = "windows")]
+fn win_reg_exe() -> PathBuf {
+    if let Ok(root) = std::env::var("SystemRoot") {
+        let p = PathBuf::from(root).join("System32").join("reg.exe");
+        if p.exists() {
+            return p;
+        }
+    }
+    PathBuf::from("reg.exe")
+}
+
+#[cfg(target_os = "windows")]
+fn win_clean_exe_path(exe_str: &str) -> &str {
+    exe_str.strip_prefix(r"\\?\").unwrap_or(exe_str)
+}
+
+#[cfg(target_os = "windows")]
+fn win_query_run_value() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new(win_reg_exe())
+        .raw_arg(format!(r#"query "{WIN_RUN_KEY}" /v Zentra"#))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn win_is_task_manager_disabled() -> bool {
+    use std::os::windows::process::CommandExt;
+    let out = match std::process::Command::new(win_reg_exe())
+        .raw_arg(format!(r#"query "{WIN_APPROVED_KEY}" /v Zentra"#))
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        Ok(o) if o.status.success() => o,
+        _ => return false,
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    // REG_BINARY line starts with 02 (enabled) or 03 (disabled in Windows 11 Task Manager).
+    for line in text.lines() {
+        if let Some(pos) = line.find("REG_BINARY") {
+            let hex = line[pos + "REG_BINARY".len()..].trim();
+            if let Some(first_two) = hex.get(0..2) {
+                return first_two == "03" || first_two == "01" || first_two == "05";
+            }
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn win_write_run_entry(exe_str: &str, clear_approved: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let clean = win_clean_exe_path(exe_str);
+    let escaped = clean.replace('"', r#"\""#);
+    let add_args = format!(
+        r#"add "{WIN_RUN_KEY}" /v Zentra /t REG_SZ /d "\"{escaped}\" --background" /f"#
+    );
+    let out = std::process::Command::new(win_reg_exe())
+        .raw_arg(&add_args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| format!("Could not update Windows startup entry: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !err.is_empty() { err } else { stdout };
+        return Err(if detail.is_empty() {
+            "Windows rejected the startup registration.".to_string()
+        } else {
+            format!("Windows rejected startup registration: {detail}")
+        });
+    }
+    if clear_approved {
+        let _ = std::process::Command::new(win_reg_exe())
+            .raw_arg(format!(r#"delete "{WIN_APPROVED_KEY}" /v Zentra /f"#))
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+    }
+    if win_query_run_value().is_none() {
+        return Err("Startup entry was not saved to Windows registry.".to_string());
+    }
+    Ok(())
+}
+
+fn ensure_autostart_on_launch(wants_startup: bool) {
+    if !wants_startup {
+        return;
+    }
+    let exe_str = match std::env::current_exe() {
+        Ok(p) => p.to_string_lossy().to_string(),
+        Err(_) => return,
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        let clean = win_clean_exe_path(&exe_str);
+        let expected_lower = format!("\"{clean}\" --background").to_lowercase();
+        let needs_write = match win_query_run_value() {
+            Some(existing) => !existing.to_lowercase().contains(&expected_lower),
+            None => true,
+        };
+        if needs_write {
+            // Preserve user's Task Manager Enabled/Disabled toggle if already set.
+            let _ = win_write_run_entry(&exe_str, false);
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = exe_str;
+        if !get_autostart() {
+            let _ = set_autostart(true);
+        }
+    }
+}
+
 #[tauri::command]
 fn get_autostart() -> bool {
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        return std::process::Command::new("reg")
-            .args([
-                "query",
-                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                "/v",
-                "Zentra",
-            ])
-            .creation_flags(0x08000000)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        return win_query_run_value().is_some() && !win_is_task_manager_disabled();
     }
 
     #[cfg(target_os = "macos")]
@@ -606,39 +724,14 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let out = if enabled {
-            let quoted = format!("\"{exe_str}\"");
-            std::process::Command::new("reg")
-                .args([
-                    "add",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "Zentra",
-                    "/t",
-                    "REG_SZ",
-                    "/d",
-                    &quoted,
-                    "/f",
-                ])
-                .creation_flags(0x08000000)
-                .output()
-                .map_err(|e| format!("Could not update Windows startup entry: {e}"))?
-        } else {
-            std::process::Command::new("reg")
-                .args([
-                    "delete",
-                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
-                    "/v",
-                    "Zentra",
-                    "/f",
-                ])
-                .creation_flags(0x08000000)
-                .output()
-                .map_err(|e| format!("Could not remove Windows startup entry: {e}"))?
-        };
-        if enabled && !out.status.success() {
-            return Err("Windows rejected the startup registration.".to_string());
+        if enabled {
+            return win_write_run_entry(&exe_str, true);
         }
+        let _ = std::process::Command::new(win_reg_exe())
+            .raw_arg(format!(r#"delete "{WIN_RUN_KEY}" /v Zentra /f"#))
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Could not remove Windows startup entry: {e}"))?;
         return Ok(());
     }
 
@@ -651,7 +744,7 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
             std::fs::create_dir_all(&agents_dir)
                 .map_err(|e| format!("Could not create LaunchAgents dir: {e}"))?;
             let plist = format!(
-                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>app.zentra.desktop</string><key>ProgramArguments</key><array><string>{}</string></array><key>RunAtLoad</key><true/></dict></plist>\n",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>app.zentra.desktop</string><key>ProgramArguments</key><array><string>{}</string><string>--background</string></array><key>RunAtLoad</key><true/></dict></plist>\n",
                 exe_str.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
             );
             std::fs::write(&plist_path, plist)
@@ -671,7 +764,7 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
             std::fs::create_dir_all(&dir)
                 .map_err(|e| format!("Could not create autostart dir: {e}"))?;
             let content = format!(
-                "[Desktop Entry]\nType=Application\nName=Zentra\nExec=\"{exe_str}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+                "[Desktop Entry]\nType=Application\nName=Zentra\nExec=\"{exe_str}\" --background\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
             );
             std::fs::write(&desktop_path, content)
                 .map_err(|e| format!("Could not write autostart entry: {e}"))?;
@@ -748,6 +841,14 @@ pub fn run() {
             ensure_zentra_subfolders(&default_zentra_root());
             let db_path = data_dir.join("zentra.db");
             let db = Arc::new(Database::open(&db_path)?);
+            let wants_startup = db
+                .load_settings()
+                .ok()
+                .flatten()
+                .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+                .and_then(|v| v.get("startWithSystem").and_then(|b| b.as_bool()))
+                .unwrap_or(true);
+            ensure_autostart_on_launch(wants_startup);
             let engine = Arc::new(DownloadEngine::new()?);
             let mut sys = System::new();
             sys.refresh_cpu_usage();
@@ -761,6 +862,13 @@ pub fn run() {
             });
             bridge::spawn_bridge_server(app.handle().clone());
             bridge::spawn_http_bridge_server(app.handle().clone());
+
+            // Launch quietly straight into System Tray when started at OS login.
+            if std::env::args().any(|a| a == "--background") {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
 
             // System tray: keep Zentra running quietly in the background
             let show_item = MenuItem::with_id(app, "show", "Open Zentra", true, None::<&str>)?;

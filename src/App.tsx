@@ -338,11 +338,13 @@ export default function App() {
         } else if (info.defaultDownloadDir) {
           setSettings((prev) => ({ ...prev, defaultFolder: info.defaultDownloadDir }));
         }
-        // Keep real OS login autostart synced with the user's setting
+        // Trust Rust setup() + Windows Task Manager as the live source of truth
+        // so disabling Zentra in Task Manager is reflected honestly in Settings.
         if (detected.mode === "tauri") {
           const osEnabled = await apiGetAutostart(detected.mode);
-          if (osEnabled !== null && osEnabled !== wantsStartup) {
-            void apiSetAutostart(detected.mode, wantsStartup).catch(() => {});
+          if (osEnabled !== null && osEnabled !== wantsStartup && !disposed) {
+            wantsStartup = osEnabled;
+            setSettings((prev) => ({ ...prev, startWithSystem: osEnabled }));
           }
         }
         settingsLoadedRef.current = true;
@@ -447,9 +449,23 @@ export default function App() {
 
   const handleUpdateSettings = (patch: Partial<AppSettings>) => {
     if (typeof patch.startWithSystem === "boolean" && backendMode === "tauri") {
-      void apiSetAutostart(backendMode, patch.startWithSystem).catch((err) =>
-        notify("failed", "Could not update startup setting", String(err))
-      );
+      const targetEnabled = patch.startWithSystem;
+      void apiSetAutostart(backendMode, targetEnabled)
+        .then(async () => {
+          const confirmed = await apiGetAutostart(backendMode);
+          if (confirmed !== null && confirmed !== targetEnabled) {
+            setSettings((prev) => ({ ...prev, startWithSystem: confirmed }));
+            notify(
+              "failed",
+              "Startup setting not confirmed",
+              "Windows did not apply the startup change."
+            );
+          }
+        })
+        .catch((err) => {
+          setSettings((prev) => ({ ...prev, startWithSystem: !targetEnabled }));
+          notify("failed", "Could not update startup setting", String(err));
+        });
     }
     setSettings((prev) => {
       const next = { ...prev, ...patch };
