@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Trash2, X } from "lucide-react";
 
 export interface ConfirmActionState {
@@ -8,7 +8,9 @@ export interface ConfirmActionState {
   cancelLabel?: string;
   tone?: "danger" | "warning" | "neutral";
   items?: string[];
-  onConfirm: () => void | Promise<void>;
+  checkboxLabel?: string;
+  defaultChecked?: boolean;
+  onConfirm: (checked?: boolean) => void | Promise<void>;
 }
 
 interface ConfirmActionModalProps {
@@ -21,9 +23,11 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
   onClose,
 }) => {
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
+  const [checked, setChecked] = useState(false);
 
   useEffect(() => {
     if (!state) return;
+    setChecked(Boolean(state.defaultChecked));
     cancelBtnRef.current?.focus();
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -119,6 +123,18 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
           </div>
         )}
 
+        {state.checkboxLabel && (
+          <label className="mx-5 mb-4 flex cursor-pointer select-none items-center gap-2.5 text-xs text-ink-2">
+            <input
+              type="checkbox"
+              checked={checked}
+              onChange={(e) => setChecked(e.target.checked)}
+              className="h-3.5 w-3.5 rounded border-line-strong accent-accent"
+            />
+            <span>{state.checkboxLabel}</span>
+          </label>
+        )}
+
         <div className="flex items-center justify-end gap-2 border-t border-line bg-sidebar px-5 py-3.5">
           <button
             ref={cancelBtnRef}
@@ -132,8 +148,9 @@ export const ConfirmActionModal: React.FC<ConfirmActionModalProps> = ({
             type="button"
             onClick={async () => {
               const fn = state.onConfirm;
+              const opt = checked;
               onClose();
-              await fn();
+              await fn(opt);
             }}
             className={`h-9 rounded-lg px-4 text-xs font-medium transition-opacity ${confirmBtnClass}`}
           >

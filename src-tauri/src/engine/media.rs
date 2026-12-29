@@ -52,31 +52,77 @@ pub struct MediaInfoResult {
     pub error: Option<String>,
 }
 
-/// Checks whether `yt-dlp` and `ffmpeg` are available on the user's PATH.
-pub fn check_media_tools() -> MediaToolsStatus {
-    let mut ytdlp_cmd = std::process::Command::new("yt-dlp");
-    ytdlp_cmd.arg("--version");
+/// Resolves `yt-dlp` or `ffmpeg` even if Explorer/PATH hasn't refreshed on Windows/macOS/Linux.
+fn resolve_tool_bin(tool: &str) -> PathBuf {
     #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        ytdlp_cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let ytdlp_version = ytdlp_cmd
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty());
+    let exe_name = format!("{tool}.exe");
+    #[cfg(not(target_os = "windows"))]
+    let exe_name = tool.to_string();
 
-    let mut ffmpeg_cmd = std::process::Command::new("ffmpeg");
-    ffmpeg_cmd.arg("-version");
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            let l = PathBuf::from(local);
+            candidates.push(l.join("Python").join("bin").join(&exe_name));
+            candidates.push(l.join("Microsoft").join("WinGet").join("Links").join(&exe_name));
+            candidates.push(
+                l.join("Programs")
+                    .join("Python")
+                    .join("Python313")
+                    .join("Scripts")
+                    .join(&exe_name),
+            );
+            candidates.push(
+                l.join("Programs")
+                    .join("Python")
+                    .join("Python312")
+                    .join("Scripts")
+                    .join(&exe_name),
+            );
+            candidates.push(l.join("Programs").join(tool).join(&exe_name));
+        }
+        if let Ok(home) = std::env::var("USERPROFILE") {
+            candidates.push(PathBuf::from(home).join("scoop").join("shims").join(&exe_name));
+        }
+        candidates.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin").join(&exe_name));
+        for c in candidates {
+            if c.is_file() {
+                return c;
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut candidates = vec![
+            PathBuf::from("/opt/homebrew/bin").join(&exe_name),
+            PathBuf::from("/usr/local/bin").join(&exe_name),
+            PathBuf::from("/usr/bin").join(&exe_name),
+        ];
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join(".local/bin").join(&exe_name));
+        }
+        for c in candidates {
+            if c.is_file() {
+                return c;
+            }
+        }
+    }
+
+    PathBuf::from(exe_name)
+}
+
+fn tool_is_available(tool: &str, version_arg: &str) -> Option<String> {
+    let bin = resolve_tool_bin(tool);
+    let mut cmd = std::process::Command::new(bin);
+    cmd.arg(version_arg);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        ffmpeg_cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let ffmpeg_version = ffmpeg_cmd
-        .output()
+    cmd.output()
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| {
@@ -85,7 +131,13 @@ pub fn check_media_tools() -> MediaToolsStatus {
                 .next()
                 .map(|line| line.trim().to_string())
         })
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+}
+
+/// Checks whether `yt-dlp` and `ffmpeg` are available on the user's PC.
+pub fn check_media_tools() -> MediaToolsStatus {
+    let ytdlp_version = tool_is_available("yt-dlp", "--version");
+    let ffmpeg_version = tool_is_available("ffmpeg", "-version");
 
     MediaToolsStatus {
         ytdlp_available: ytdlp_version.is_some(),
@@ -147,7 +199,7 @@ pub async fn fetch_media_formats(raw_url: &str) -> MediaInfoResult {
     };
 
     let host = parsed.host_str().map(|s| s.to_string());
-    let mut probe_cmd = Command::new("yt-dlp");
+    let mut probe_cmd = Command::new(resolve_tool_bin("yt-dlp"));
     probe_cmd
         .args(["-J", "--no-playlist", "--no-warnings", "--"])
         .arg(parsed.as_str())
@@ -316,27 +368,46 @@ pub async fn run_ytdlp_download(
     let _ = db.update_status(&record.id, "downloading", None, None);
     emit_updated(app, db, &record.id);
 
-    let mut cmd = Command::new("yt-dlp");
+    let ffmpeg_bin = resolve_tool_bin("ffmpeg");
+    let has_ffmpeg = tool_is_available("ffmpeg", "-version").is_some();
+
+    let mut cmd = Command::new(resolve_tool_bin("yt-dlp"));
     cmd.arg("--no-playlist")
         .arg("--newline")
         .arg("--no-warnings")
-        .arg("--embed-metadata")
-        .arg("--embed-thumbnail")
-        .arg("--convert-thumbnails")
-        .arg("jpg")
+        .arg("--no-mtime")
         .arg("--progress-template")
         .arg("download:ZENTRA|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s")
         .arg("-o")
         .arg(&final_path);
 
-    if record.category.eq_ignore_ascii_case("music") {
-        cmd.args(["-x", "--audio-format", "mp3", "--audio-quality", "0"]);
-    } else {
-        cmd.args(["--merge-output-format", "mp4"]);
+    if has_ffmpeg {
+        if let Some(dir) = ffmpeg_bin.parent().filter(|p| !p.as_os_str().is_empty()) {
+            cmd.arg("--ffmpeg-location").arg(dir);
+        }
+        cmd.arg("--embed-metadata");
     }
 
-    if let Some(fmt) = format_id.filter(|s| !s.trim().is_empty()) {
+    if record.category.eq_ignore_ascii_case("music") {
+        if has_ffmpeg {
+            cmd.args(["-x", "--audio-format", "mp3", "--audio-quality", "0"]);
+        }
+        let fmt = format_id
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("bestaudio/best");
         cmd.arg("-f").arg(fmt);
+    } else {
+        if has_ffmpeg {
+            cmd.args(["--merge-output-format", "mp4"]);
+            if let Some(fmt) = format_id.filter(|s| !s.trim().is_empty()) {
+                cmd.arg("-f").arg(fmt);
+            } else {
+                cmd.args(["-f", "bestvideo+bestaudio/best"]);
+            }
+        } else {
+            // Single-stream fallback when ffmpeg isn't installed on this PC.
+            cmd.args(["-f", "best[ext=mp4]/best"]);
+        }
     }
 
     cmd.arg("--")

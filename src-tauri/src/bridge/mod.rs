@@ -15,10 +15,107 @@ use crate::security;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{window::Color, AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
+
+/// Opens or focuses the standalone borderless always-on-top `"popup"` window
+/// without popping the giant main Zentra window over YouTube/browsers.
+pub fn show_floating_popup(app: &AppHandle, payload: BridgeDownloadPopupPayload) {
+    if let Ok(mut slot) = app.state::<crate::AppState>().pending_popup.lock() {
+        *slot = Some(payload.clone());
+    }
+
+    if let Some(win) = app.get_webview_window("popup") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = win.emit("bridge-download-request", payload);
+        return;
+    }
+
+    let built = WebviewWindowBuilder::new(
+        app,
+        "popup",
+        WebviewUrl::App("index.html?window=popup".into()),
+    )
+    .title("Zentra — Download")
+    .inner_size(560.0, 480.0)
+    .min_inner_size(440.0, 320.0)
+    .resizable(false)
+    .decorations(false)
+    .always_on_top(true)
+    .center()
+    .focused(true)
+    .background_color(Color(246, 244, 239, 255))
+    .build();
+
+    if built.is_err() {
+        // Safe fallback: if WebView creation fails, show main window as before.
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        let _ = app.emit("bridge-download-request", payload);
+    }
+}
+
+/// Opens a sleek standalone top-center floating completion popup (`"done"` window)
+/// without bringing the giant main Zentra window over the user's screen.
+pub fn show_complete_popup(app: &AppHandle, record: crate::storage::DownloadRecord) {
+    let state = app.state::<crate::AppState>();
+    // Respect user's notification toggle if saved.
+    if let Ok(Some(json)) = state.db.load_settings() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
+            if v.get("enableNotifications").and_then(|b| b.as_bool()) == Some(false)
+                || v.get("notifyOnComplete").and_then(|b| b.as_bool()) == Some(false)
+            {
+                return;
+            }
+        }
+    }
+
+    // Deduplicate so each finished download triggers the popup exactly once.
+    if let Ok(mut seen) = state.notified_done_ids.lock() {
+        if !seen.insert(record.id.clone()) {
+            return;
+        }
+    }
+
+    let batch = if let Ok(mut list) = state.pending_done.lock() {
+        list.retain(|x| x.id != record.id);
+        list.insert(0, record);
+        list.truncate(6);
+        list.clone()
+    } else {
+        return;
+    };
+
+    if let Some(win) = app.get_webview_window("done") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        let _ = win.emit("download-complete-popup", batch);
+        return;
+    }
+
+    let _ = WebviewWindowBuilder::new(
+        app,
+        "done",
+        WebviewUrl::App("index.html?window=done".into()),
+    )
+    .title("Zentra — Download Complete")
+    .inner_size(520.0, 236.0)
+    .resizable(false)
+    .decorations(false)
+    .always_on_top(true)
+    .center()
+    .focused(true)
+    .background_color(Color(255, 255, 255, 255))
+    .build();
+}
 
 pub const BRIDGE_ADDR: &str = "127.0.0.1:49321";
 pub const HTTP_BRIDGE_ADDR: &str = "127.0.0.1:49322";
@@ -371,13 +468,8 @@ async fn handle_client(
                 is_media: msg_type == "CONFIRM_MEDIA_DOWNLOAD",
             };
 
-            // Bring Zentra window to front so the Download Confirmation Popup is immediate
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-            let _ = app.emit("bridge-download-request", popup_payload);
+            // Show sleek standalone floating popup without lifting main Zentra window
+            show_floating_popup(&app, popup_payload);
 
             write_reply(&mut write_half, BridgeReply {
                 ok: true,
@@ -523,12 +615,125 @@ async fn handle_http_client(app: AppHandle, mut stream: TcpStream) -> Result<(),
 
     match (method, path) {
         ("GET", "/api/platform") => {
+            let tools = media::check_media_tools();
             let payload = serde_json::json!({
                 "ok": true,
                 "os": std::env::consts::OS,
                 "arch": std::env::consts::ARCH,
                 "appVersion": env!("CARGO_PKG_VERSION"),
+                "defaultDownloadDir": crate::default_zentra_root().to_string_lossy().to_string(),
+                "ytdlpAvailable": tools.ytdlp_available,
+                "ffmpegAvailable": tools.ffmpeg_available,
                 "mode": "desktop"
+            });
+            write_http_response(&mut stream, "200 OK", &origin, &payload.to_string()).await;
+        }
+        ("GET", "/api/disk") => {
+            let disk = crate::get_disk_space_info(None);
+            let body = serde_json::to_string(&disk).unwrap_or_else(|_| "null".to_string());
+            write_http_response(&mut stream, "200 OK", &origin, &body).await;
+        }
+        ("GET", "/api/downloads") => {
+            let state = app.state::<crate::AppState>();
+            match state.db.list_downloads() {
+                Ok(list) => {
+                    let body = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
+                    write_http_response(&mut stream, "200 OK", &origin, &body).await;
+                }
+                Err(err) => {
+                    let err_json = serde_json::json!({ "ok": false, "error": err });
+                    write_http_response(&mut stream, "500 Internal Server Error", &origin, &err_json.to_string()).await;
+                }
+            }
+        }
+        ("POST", "/api/probe") => {
+            let val: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap_or_default();
+            let raw_url = val.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let state = app.state::<crate::AppState>();
+            let probe = state.engine.probe_url(raw_url).await;
+            let body = serde_json::to_string(&probe).unwrap_or_else(|_| r#"{"valid":false}"#.to_string());
+            write_http_response(&mut stream, "200 OK", &origin, &body).await;
+        }
+        ("POST", "/api/downloads") => {
+            let val: serde_json::Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(_) => {
+                    write_http_response(&mut stream, "400 Bad Request", &origin, r#"{"ok":false,"error":"Invalid JSON"}"#).await;
+                    return Ok(());
+                }
+            };
+            let raw_url = val.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let parsed = match security::validate_http_url(&raw_url) {
+                Ok(u) => u,
+                Err(err) => {
+                    let err_json = serde_json::json!({ "ok": false, "error": err.to_string() });
+                    write_http_response(&mut stream, "400 Bad Request", &origin, &err_json.to_string()).await;
+                    return Ok(());
+                }
+            };
+            let filename = val
+                .get("filename")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| security::extract_safe_filename_from_url(&parsed));
+            let req = crate::StartDownloadRequest {
+                url: parsed.to_string(),
+                filename,
+                folder: val.get("folder").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                category: val.get("category").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                start_paused: val.get("startPaused").and_then(|v| v.as_bool()).unwrap_or(false),
+                smart_sort: Some(val.get("smartSort").and_then(|v| v.as_bool()).unwrap_or(true)),
+                total_bytes: val.get("totalBytes").and_then(|v| v.as_u64()),
+                accepts_ranges: val.get("acceptsRanges").and_then(|v| v.as_bool()).unwrap_or(false),
+                etag: val.get("etag").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                last_modified: val.get("lastModified").and_then(|v| v.as_str()).map(|s| s.to_string()),
+                content_type: val.get("contentType").and_then(|v| v.as_str()).map(|s| s.to_string()),
+            };
+            match crate::queue_direct_download_internal(&app, req).await {
+                Ok(rec) => {
+                    let body = serde_json::to_string(&rec).unwrap_or_else(|_| r#"{"ok":true}"#.to_string());
+                    write_http_response(&mut stream, "200 OK", &origin, &body).await;
+                }
+                Err(err) => {
+                    let err_json = serde_json::json!({ "ok": false, "error": err });
+                    write_http_response(&mut stream, "400 Bad Request", &origin, &err_json.to_string()).await;
+                }
+            }
+        }
+        ("GET", "/api/stats") => {
+            let state = app.state::<crate::AppState>();
+            let items = state.db.list_downloads().unwrap_or_default();
+            let mut completed = 0u64;
+            let mut active = 0u64;
+            let mut failed = 0u64;
+            let mut total_bytes = 0u64;
+            let mut by_category: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+            let mut by_host: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+            for rec in &items {
+                if rec.deleted_at.is_some() {
+                    continue;
+                }
+                *by_category.entry(rec.category.clone()).or_insert(0) += 1;
+                *by_host.entry(rec.host.clone()).or_insert(0) += 1;
+                match rec.status.as_str() {
+                    "completed" => {
+                        completed += 1;
+                        total_bytes = total_bytes.saturating_add(rec.total_bytes.unwrap_or(rec.downloaded_bytes));
+                    }
+                    "downloading" => active += 1,
+                    "failed" => failed += 1,
+                    _ => {}
+                }
+            }
+            let payload = serde_json::json!({
+                "totalDownloads": items.iter().filter(|r| r.deleted_at.is_none()).count(),
+                "completed": completed,
+                "active": active,
+                "failed": failed,
+                "totalBytesDownloaded": total_bytes,
+                "byCategory": by_category,
+                "byHost": by_host
             });
             write_http_response(&mut stream, "200 OK", &origin, &payload.to_string()).await;
         }
@@ -612,13 +817,75 @@ async fn handle_http_client(app: AppHandle, mut stream: TcpStream) -> Result<(),
                 is_media,
             };
 
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-            let _ = app.emit("bridge-download-request", popup_payload);
+            show_floating_popup(&app, popup_payload);
             write_http_response(&mut stream, "200 OK", &origin, r#"{"ok":true}"#).await;
+        }
+        ("POST", "/api/media/download") => {
+            let val: serde_json::Value = match serde_json::from_slice(&body_bytes) {
+                Ok(v) => v,
+                Err(_) => {
+                    write_http_response(&mut stream, "400 Bad Request", &origin, r#"{"ok":false,"error":"Invalid JSON"}"#).await;
+                    return Ok(());
+                }
+            };
+            let req = crate::StartMediaDownloadRequest {
+                url: val.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                filename: val
+                    .get("filename")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("video.mp4")
+                    .to_string(),
+                folder: val
+                    .get("folder")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                category: val
+                    .get("category")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("videos")
+                    .to_string(),
+                smart_sort: Some(val.get("smartSort").and_then(|v| v.as_bool()).unwrap_or(true)),
+                format_id: val
+                    .get("formatId")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .filter(|s| !s.trim().is_empty()),
+            };
+            match crate::queue_media_download_internal(&app, req).await {
+                Ok(rec) => {
+                    let body = serde_json::to_string(&rec).unwrap_or_else(|_| r#"{"ok":true}"#.to_string());
+                    write_http_response(&mut stream, "200 OK", &origin, &body).await;
+                }
+                Err(err) => {
+                    let err_json = serde_json::json!({ "ok": false, "error": err });
+                    write_http_response(&mut stream, "400 Bad Request", &origin, &err_json.to_string()).await;
+                }
+            }
+        }
+        ("POST", p) if p.starts_with("/api/downloads/") && (p.ends_with("/pause") || p.ends_with("/resume")) => {
+            let state = app.state::<crate::AppState>();
+            let trimmed = p.trim_start_matches("/api/downloads/");
+            if let Some(id) = trimmed.strip_suffix("/pause") {
+                let sent = state.engine.send_control(id, crate::engine::ControlSignal::Pause).await;
+                if !sent {
+                    let _ = state.db.update_status(id, "paused", None, None);
+                    crate::engine::emit_updated(&app, &state.db, id);
+                }
+                write_http_response(&mut stream, "200 OK", &origin, r#"{"ok":true}"#).await;
+            } else if let Some(id) = trimmed.strip_suffix("/resume") {
+                match state.db.get_download(id) {
+                    Ok(Some(rec)) => {
+                        if rec.status != "completed" {
+                            let _ = state.engine.spawn_download(app.clone(), state.db.clone(), rec, true).await;
+                        }
+                        write_http_response(&mut stream, "200 OK", &origin, r#"{"ok":true}"#).await;
+                    }
+                    _ => {
+                        write_http_response(&mut stream, "404 Not Found", &origin, r#"{"ok":false,"error":"Not found"}"#).await;
+                    }
+                }
+            }
         }
         _ => {
             write_http_response(&mut stream, "404 Not Found", &origin, r#"{"ok":false,"error":"Not found"}"#).await;

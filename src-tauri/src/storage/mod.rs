@@ -27,7 +27,8 @@ CREATE TABLE IF NOT EXISTS downloads (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     error_code TEXT,
-    error_message TEXT
+    error_message TEXT,
+    deleted_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS download_sources (
@@ -99,6 +100,7 @@ pub struct DownloadRecord {
     pub scheduled_at: Option<String>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
+    pub deleted_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -130,9 +132,13 @@ impl Database {
             .map_err(|e| format!("Failed to configure SQLite pragmas: {e}"))?;
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|e| format!("Failed to run database migrations: {e}"))?;
-        // Safe additive column migration for databases created on v0.2.0
+        // Safe additive column migrations for existing databases
         let _ = conn.execute(
             "ALTER TABLE segments ADD COLUMN segment_index INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE downloads ADD COLUMN deleted_at TEXT",
             [],
         );
 
@@ -176,6 +182,7 @@ impl Database {
             last_modified: row.get(18)?,
             content_type: row.get(19)?,
             error_message: row.get(20)?,
+            deleted_at: row.get(21)?,
         })
     }
 
@@ -190,7 +197,7 @@ impl Database {
                     d.priority, d.queue_position, d.scheduled_at, d.created_at, d.updated_at,
                     d.error_code,
                     COALESCE(s.accepts_ranges, 0), s.etag, s.last_modified, s.content_type,
-                    d.error_message
+                    d.error_message, d.deleted_at
                 FROM downloads d
                 LEFT JOIN download_sources s ON s.download_id = d.id
                 ORDER BY d.created_at DESC
@@ -220,7 +227,7 @@ impl Database {
                     d.priority, d.queue_position, d.scheduled_at, d.created_at, d.updated_at,
                     d.error_code,
                     COALESCE(s.accepts_ranges, 0), s.etag, s.last_modified, s.content_type,
-                    d.error_message
+                    d.error_message, d.deleted_at
                 FROM downloads d
                 LEFT JOIN download_sources s ON s.download_id = d.id
                 WHERE d.id = ?1
@@ -409,6 +416,45 @@ impl Database {
         Ok(())
     }
 
+    /// Moves a download record to Trash (soft-delete) so links can be restored.
+    pub fn soft_delete_download(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE downloads SET deleted_at = ?1, status = CASE WHEN status = 'downloading' THEN 'paused' ELSE status END, updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )
+        .map_err(|e| format!("Failed to move download to trash: {e}"))?;
+        Ok(())
+    }
+
+    /// Restores a soft-deleted download record from Trash back to the main list.
+    pub fn restore_download(&self, id: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE downloads SET deleted_at = NULL, updated_at = ?1 WHERE id = ?2",
+            params![now, id],
+        )
+        .map_err(|e| format!("Failed to restore download from trash: {e}"))?;
+        Ok(())
+    }
+
+    /// Permanently removes all trashed records and returns their destinations.
+    pub fn list_trashed_records(&self) -> Result<Vec<DownloadRecord>, String> {
+        Ok(self
+            .list_downloads()?
+            .into_iter()
+            .filter(|r| r.deleted_at.is_some())
+            .collect())
+    }
+
+    pub fn empty_trash(&self) -> Result<usize, String> {
+        let conn = self.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
+        conn.execute("DELETE FROM downloads WHERE deleted_at IS NOT NULL", [])
+            .map_err(|e| format!("Failed to empty trash: {e}"))
+    }
+
     /// Removes a history record only. Never deletes a completed file from disk.
     pub fn delete_download(&self, id: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
@@ -583,6 +629,7 @@ mod tests {
             scheduled_at: None,
             error_code: None,
             error_message: None,
+            deleted_at: None,
             created_at: "2026-12-26T00:00:00Z".to_string(),
             updated_at: "2026-12-26T00:00:00Z".to_string(),
         };

@@ -29,6 +29,7 @@ export type SidebarFilter =
   | "completed"
   | "failed"
   | "scheduled"
+  | "trash"
   | `cat:${DownloadCategory}`;
 
 export type ActiveView = "downloads" | "queue";
@@ -84,6 +85,7 @@ export interface DownloadItem {
   scheduledAt?: string;
   errorCode?: string;
   errorMessage?: string;
+  deletedAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }

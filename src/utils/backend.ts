@@ -269,7 +269,7 @@ export async function apiRemoveDownload(
   deleteFiles = false
 ): Promise<void> {
   if (mode === "tauri") {
-    await invoke("remove_download", { id });
+    await invoke("remove_download", { id, deleteFile: deleteFiles });
     return;
   }
   if (mode === "local-server") {
@@ -277,6 +277,88 @@ export async function apiRemoveDownload(
     await fetch(`${LOCAL_ENGINE_URL}/api/downloads/${encodeURIComponent(id)}${qs}`, {
       method: "DELETE",
     });
+  }
+}
+
+export async function apiTrashDownload(
+  mode: BackendMode,
+  id: string,
+  deleteFile = false
+): Promise<void> {
+  if (mode === "tauri") {
+    await invoke("trash_download", { id, deleteFile });
+    return;
+  }
+  await apiRemoveDownload(mode, id, deleteFile);
+}
+
+export async function apiRestoreDownload(mode: BackendMode, id: string): Promise<void> {
+  if (mode === "tauri") {
+    await invoke("restore_download", { id });
+  }
+}
+
+export async function apiEmptyTrash(
+  mode: BackendMode,
+  deleteFiles = false
+): Promise<number> {
+  if (mode === "tauri") {
+    return invoke<number>("empty_trash", { deleteFiles });
+  }
+  return 0;
+}
+
+export async function apiGetPendingPopup(): Promise<BridgeDownloadRequest | null> {
+  if (!isTauriRuntime()) return null;
+  try {
+    return await invoke<BridgeDownloadRequest | null>("get_pending_popup");
+  } catch {
+    return null;
+  }
+}
+
+export async function apiClearPendingPopup(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("clear_pending_popup");
+  } catch {
+    // ignore
+  }
+}
+
+export async function apiClosePopupWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("close_popup_window");
+  } catch {
+    // ignore
+  }
+}
+
+export async function apiGetPendingDone(): Promise<DownloadItem[]> {
+  if (!isTauriRuntime()) return [];
+  try {
+    return await invoke<DownloadItem[]>("get_pending_done");
+  } catch {
+    return [];
+  }
+}
+
+export async function apiClearPendingDone(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("clear_pending_done");
+  } catch {
+    // ignore
+  }
+}
+
+export async function apiCloseDoneWindow(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("close_done_window");
+  } catch {
+    // ignore
   }
 }
 

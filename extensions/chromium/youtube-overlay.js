@@ -136,12 +136,55 @@
 
       const head = document.createElement("div");
       head.className = "zt-dd-head";
-      head.innerHTML = `<span>Send to Zentra</span><span class="zt-dd-sub">Opens app</span>`;
+      head.innerHTML = `<span>Send to Zentra</span><span class="zt-dd-sub">Floating popup</span>`;
       menuEl.appendChild(head);
 
       const status = document.createElement("div");
       status.className = "zt-dd-foot";
-      status.textContent = "Select quality to open Zentra dialog";
+      status.textContent = "Click Best quality for instant download";
+
+      // 1-click Prism-style instant download (no waiting, no popup)
+      const bestRow = document.createElement("button");
+      bestRow.type = "button";
+      bestRow.className = "zt-dd-item";
+      bestRow.innerHTML = `
+        <span class="zt-dd-left" style="flex-direction:column;align-items:flex-start;gap:1px;">
+          <span class="zt-dd-label" style="font-weight:600;">Best quality</span>
+          <span style="font-size:11px;opacity:0.68;">Download now, without waiting</span>
+        </span>
+        <span class="zt-dd-badge">MAX</span>
+      `;
+      bestRow.addEventListener("click", (e) => {
+        e.stopPropagation();
+        status.className = "zt-dd-foot";
+        status.textContent = "Starting download…";
+        const title = getVideoTitle();
+        chrome.runtime.sendMessage(
+          {
+            type: "START_MEDIA_DIRECT",
+            url: window.location.href,
+            filename: `${title}.mp4`,
+            formatId: "",
+            category: "videos",
+            estimatedBytes: null,
+          },
+          (res) => {
+            if (res && res.ok) {
+              status.className = "zt-dd-foot ok";
+              status.textContent = "Sent to Zentra";
+              window.setTimeout(closeMenu, 600);
+            } else {
+              status.className = "zt-dd-foot err";
+              status.textContent = (res && res.error) || "Open Zentra app first";
+            }
+          }
+        );
+      });
+      menuEl.appendChild(bestRow);
+
+      const topDiv = document.createElement("div");
+      topDiv.className = "zt-dd-divider";
+      menuEl.appendChild(topDiv);
 
       PRESET_OPTIONS.forEach((opt, idx) => {
         if (opt.isAudio && idx > 0) {
@@ -177,7 +220,7 @@
             (res) => {
               if (res && res.ok) {
                 status.className = "zt-dd-foot ok";
-                status.textContent = "Opened in Zentra app";
+                status.textContent = "Sent to Zentra";
                 window.setTimeout(closeMenu, 500);
               } else {
                 status.className = "zt-dd-foot err";

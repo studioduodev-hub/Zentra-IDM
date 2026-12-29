@@ -1028,7 +1028,11 @@ async fn run_single_stream(
 
 pub fn emit_updated(app: &AppHandle, db: &Arc<Database>, id: &str) {
     if let Ok(Some(rec)) = db.get_download(id) {
-        let _ = app.emit("download-updated", rec);
+        let should_notify = rec.status == "completed" && rec.deleted_at.is_none();
+        let _ = app.emit("download-updated", rec.clone());
+        if should_notify {
+            crate::bridge::show_complete_popup(app, rec);
+        }
     }
 }
 

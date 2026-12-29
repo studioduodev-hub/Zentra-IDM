@@ -212,8 +212,8 @@ chrome.runtime.onInstalled.addListener(() => {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: CONTEXT_MENU_ID,
-      title: "Send link to Zentra",
-      contexts: ["link"],
+      title: "Download with Zentra",
+      contexts: ["link", "video", "audio", "page"],
     });
   });
   chrome.storage.local.get(
@@ -230,12 +230,42 @@ chrome.runtime.onInstalled.addListener(() => {
   );
 });
 
-chrome.contextMenus.onClicked.addListener(async (info) => {
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   if (info.menuItemId !== CONTEXT_MENU_ID) return;
-  const targetUrl = info.linkUrl;
-  if (targetUrl) {
-    await handoffUrl(targetUrl);
+  if (info.linkUrl && isSafeHttpUrl(info.linkUrl)) {
+    await handoffUrl(info.linkUrl);
+    return;
   }
+  const mediaCandidate =
+    (info.srcUrl && isSafeHttpUrl(info.srcUrl) && !info.srcUrl.startsWith("blob:")
+      ? info.srcUrl
+      : "") || info.pageUrl;
+  if (!mediaCandidate || !isSafeHttpUrl(mediaCandidate)) return;
+  const parsed = new URL(mediaCandidate);
+  const pageTitle = String((tab && tab.title) || "video")
+    .replace(/[<>:"/\\|?*]+/g, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 140);
+  const isAudio = info.mediaType === "audio";
+  const result = await sendToNativeHost({
+    type: "CONFIRM_MEDIA_DOWNLOAD",
+    version: "0.3.0",
+    url: parsed.toString(),
+    host: parsed.host,
+    filename: `${pageTitle || "video"}.${isAudio ? "mp3" : "mp4"}`,
+    qualityLabel: "Best Available",
+    formatId: "",
+    ext: isAudio ? "mp3" : "mp4",
+    category: isAudio ? "music" : "videos",
+    estimatedBytes: null,
+    source: "context-menu-media",
+    requestedAt: new Date().toISOString(),
+  });
+  await savePrefs({
+    lastStatus: result.ok ? "Sent to Zentra" : "Zentra desktop bridge not connected",
+    lastError: result.ok ? "" : result.error,
+  });
 });
 
 // Full IDM-style automatic browser download interception.

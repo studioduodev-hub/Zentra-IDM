@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   apiClearStats,
+  apiEmptyTrash,
   apiGetAutostart,
   apiGetCpuUsage,
   apiGetDiskSpace,
@@ -15,12 +16,14 @@ import {
   apiPauseDownload,
   apiRedownload,
   apiRemoveDownload,
+  apiRestoreDownload,
   apiResumeDownload,
   apiSaveSettings,
   apiSetAutostart,
   apiSetTrayStatus,
   apiStartDownload,
   apiStartMediaDownload,
+  apiTrashDownload,
   apiUpdateQueueOrder,
   detectBackendMode,
   subscribeEvents,
@@ -384,31 +387,26 @@ export default function App() {
             if (existing && existing.status !== rec.status) {
               if (rec.status === "completed") {
                 if (settingsRef.current.enableNotifications && settingsRef.current.notifyOnComplete) {
-                  // Show native OS toast + gently bring Zentra forward when hidden/minimized in tray
-                  if (document.hidden || !document.hasFocus()) {
-                    showOsNotification(
-                      formatCompleteHeading(rec.category),
-                      rec.safeFilename,
-                      `zentra-done-${rec.id}`,
-                      () =>
-                        setCompletedBatch((cur) => [
-                          rec,
-                          ...cur.filter((i) => i.id !== rec.id),
-                        ])
-                    );
-                    if (detected.mode === "tauri") {
-                      const win = getCurrentWindow();
-                      void win
-                        .unminimize()
-                        .then(() => win.show())
-                        .then(() => win.setFocus())
-                        .catch(() => {});
+                  // In Tauri desktop mode, Rust opens the sleek standalone floating
+                  // `"done"` popup window without lifting the giant main app window.
+                  if (detected.mode !== "tauri") {
+                    if (document.hidden || !document.hasFocus()) {
+                      showOsNotification(
+                        formatCompleteHeading(rec.category),
+                        rec.safeFilename,
+                        `zentra-done-${rec.id}`,
+                        () =>
+                          setCompletedBatch((cur) => [
+                            rec,
+                            ...cur.filter((i) => i.id !== rec.id),
+                          ])
+                      );
                     }
+                    setCompletedBatch((cur) => [
+                      rec,
+                      ...cur.filter((i) => i.id !== rec.id),
+                    ]);
                   }
-                  setCompletedBatch((cur) => [
-                    rec,
-                    ...cur.filter((i) => i.id !== rec.id),
-                  ]);
                 }
                 if (settingsRef.current.autoOpenFolderOnComplete) {
                   apiOpenFolder(detected.mode, rec.destination).catch(() => {});
@@ -508,14 +506,21 @@ export default function App() {
 
   const counts = useMemo(() => {
     const byCat: Record<string, number> = {};
+    let all = 0;
     let active = 0;
     let queue = 0;
     let completed = 0;
     let failed = 0;
     let scheduled = 0;
+    let trash = 0;
     let aggregateSpeed = 0;
 
     for (const d of downloads) {
+      if (d.deletedAt) {
+        trash += 1;
+        continue;
+      }
+      all += 1;
       byCat[d.category] = (byCat[d.category] ?? 0) + 1;
       if (d.status === "downloading") {
         active += 1;
@@ -528,12 +533,13 @@ export default function App() {
     }
 
     return {
-      all: downloads.length,
+      all,
       active,
       queue,
       completed,
       failed,
       scheduled,
+      trash,
       byCat,
       aggregateSpeed,
     };
@@ -590,15 +596,20 @@ export default function App() {
   const filteredDownloads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = downloads.filter((d) => {
-      if (sidebarFilter === "unfinished" && d.status === "completed") return false;
-      if (sidebarFilter === "active" && d.status !== "downloading") return false;
-      if (sidebarFilter === "queue" && d.status !== "queued") return false;
-      if (sidebarFilter === "completed" && d.status !== "completed") return false;
-      if (sidebarFilter === "failed" && d.status !== "failed") return false;
-      if (sidebarFilter === "scheduled" && d.status !== "scheduled") return false;
-      if (sidebarFilter.startsWith("cat:")) {
-        const cat = sidebarFilter.slice(4);
-        if (d.category !== cat) return false;
+      if (sidebarFilter === "trash") {
+        if (!d.deletedAt) return false;
+      } else {
+        if (d.deletedAt) return false;
+        if (sidebarFilter === "unfinished" && d.status === "completed") return false;
+        if (sidebarFilter === "active" && d.status !== "downloading") return false;
+        if (sidebarFilter === "queue" && d.status !== "queued") return false;
+        if (sidebarFilter === "completed" && d.status !== "completed") return false;
+        if (sidebarFilter === "failed" && d.status !== "failed") return false;
+        if (sidebarFilter === "scheduled" && d.status !== "scheduled") return false;
+        if (sidebarFilter.startsWith("cat:")) {
+          const cat = sidebarFilter.slice(4);
+          if (d.category !== cat) return false;
+        }
       }
       if (!q) return true;
       return (
@@ -927,6 +938,85 @@ export default function App() {
     );
   };
 
+  const executeTrashIds = async (ids: string[], deleteFiles = false) => {
+    const nowIso = new Date().toISOString();
+    if (backendMode !== "none") {
+      for (const id of ids) {
+        await apiTrashDownload(backendMode, id, deleteFiles).catch((err) =>
+          showToast(`Trash error: ${String(err)}`)
+        );
+      }
+    }
+    const set = new Set(ids);
+    setDownloads((prev) =>
+      prev.map((d) =>
+        set.has(d.id)
+          ? {
+              ...d,
+              deletedAt: nowIso,
+              status: d.status === "downloading" ? "paused" : d.status,
+              speedBytesPerSec: 0,
+            }
+          : d
+      )
+    );
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) next.delete(id);
+      return next;
+    });
+    notify(
+      "info",
+      ids.length === 1 ? "Moved to Trash" : `Moved ${ids.length} items to Trash`,
+      deleteFiles ? "Files were also deleted from disk." : "You can restore links anytime from Trash."
+    );
+  };
+
+  const handleRestoreIds = async (ids: string[]) => {
+    if (ids.length === 0) return;
+    if (backendMode !== "none") {
+      for (const id of ids) {
+        await apiRestoreDownload(backendMode, id).catch((err) =>
+          showToast(`Restore error: ${String(err)}`)
+        );
+      }
+    }
+    const set = new Set(ids);
+    setDownloads((prev) =>
+      prev.map((d) => (set.has(d.id) ? { ...d, deletedAt: null } : d))
+    );
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) next.delete(id);
+      return next;
+    });
+    notify(
+      "info",
+      ids.length === 1 ? "Restored from Trash" : `Restored ${ids.length} items`
+    );
+  };
+
+  const handleEmptyTrash = () => {
+    if (counts.trash === 0) return;
+    setConfirmAction({
+      title: "Empty Trash?",
+      description: `Permanently delete ${counts.trash} item(s) from Trash. This cannot be undone.`,
+      confirmLabel: "Empty trash",
+      tone: "danger",
+      checkboxLabel: "Also delete the downloaded files from disk",
+      onConfirm: async (deleteFiles) => {
+        if (backendMode !== "none") {
+          await apiEmptyTrash(backendMode, Boolean(deleteFiles)).catch((err) =>
+            showToast(`Empty trash error: ${String(err)}`)
+          );
+        }
+        setDownloads((prev) => prev.filter((d) => !d.deletedAt));
+        setSelectedIds(new Set());
+        notify("info", "Trash emptied");
+      },
+    });
+  };
+
   const handleRemoveIds = (ids: string[], deleteFiles = false) => {
     if (ids.length === 0) {
       openPanelWithActivity(
@@ -941,39 +1031,45 @@ export default function App() {
       .filter((d) => ids.includes(d.id))
       .map((d) => d.safeFilename);
 
-    if (deleteFiles) {
+    // Inside Trash → delete permanently
+    if (sidebarFilter === "trash") {
       setConfirmAction({
         title:
           ids.length === 1
-            ? "Delete file permanently?"
-            : `Delete ${ids.length} files permanently?`,
+            ? "Delete permanently?"
+            : `Delete ${ids.length} items permanently?`,
         description:
-          "This removes the download entry and permanently deletes the file(s) from disk. This action cannot be undone.",
-        confirmLabel: ids.length === 1 ? "Delete file" : "Delete all",
+          "This permanently removes the selected entries from Trash. This action cannot be undone.",
+        confirmLabel: "Delete",
         tone: "danger",
         items: targetNames,
-        onConfirm: () => executeRemoveIds(ids, true),
+        checkboxLabel: "Also delete the downloaded files from disk",
+        defaultChecked: deleteFiles,
+        onConfirm: (checked) => executeRemoveIds(ids, Boolean(checked)),
       });
       return;
     }
 
-    if (settings.confirmBeforeDelete) {
+    // Normal views → soft-delete to Trash with optional file deletion checkbox
+    if (settings.confirmBeforeDelete || deleteFiles) {
       setConfirmAction({
         title:
           ids.length === 1
-            ? "Remove from list?"
-            : `Remove ${ids.length} items from list?`,
+            ? "Move to trash?"
+            : `Move ${ids.length} items to trash?`,
         description:
-          "Only the history entry will be removed. Completed files stay safe on disk.",
-        confirmLabel: "Remove",
-        tone: "warning",
+          "You can restore deleted download links anytime from the Trash folder.",
+        confirmLabel: "Move to trash",
+        tone: "danger",
         items: targetNames,
-        onConfirm: () => executeRemoveIds(ids, false),
+        checkboxLabel: "Also delete the downloaded files from disk",
+        defaultChecked: deleteFiles,
+        onConfirm: (checked) => executeTrashIds(ids, Boolean(checked)),
       });
       return;
     }
 
-    void executeRemoveIds(ids, false);
+    void executeTrashIds(ids, false);
   };
 
   const handleOpenFile = async (item: DownloadItem) => {
@@ -1490,6 +1586,32 @@ export default function App() {
                   {counts.completed}
                 </span>
               </button>
+
+              {/* Trash (soft-delete + restore links) */}
+              <button
+                type="button"
+                onClick={() => selectSidebarFilter("trash")}
+                className={`flex h-9 w-full items-center justify-between rounded-xl px-2.5 text-[13px] transition-colors ${
+                  activeView === "downloads" && sidebarFilter === "trash"
+                    ? "bg-raised text-ink shadow-active"
+                    : "text-ink-2 hover:bg-raised/60 hover:text-ink"
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <Trash2
+                    className={`h-[16px] w-[16px] shrink-0 ${
+                      activeView === "downloads" && sidebarFilter === "trash"
+                        ? "text-semantic-danger"
+                        : "text-ink-3"
+                    }`}
+                    strokeWidth={1.6}
+                  />
+                  <span className="font-medium">Trash</span>
+                </span>
+                <span className="font-mono text-[11px] tabular-nums text-ink-3">
+                  {counts.trash}
+                </span>
+              </button>
             </div>
           )}
         </div>
@@ -1775,7 +1897,40 @@ export default function App() {
               onPause={(id) => pauseIds([id])}
             />
           ) : (
-            <div key={`downloads-${sidebarFilter}`} className="anim-view min-h-0 flex-1 overflow-auto">
+            <div key={`downloads-${sidebarFilter}`} className="anim-view flex min-h-0 flex-1 flex-col overflow-hidden">
+              {sidebarFilter === "trash" && (
+                <div className="flex shrink-0 items-center justify-between gap-3 border-b border-line bg-sidebar/70 px-4 py-2.5 text-xs">
+                  <div className="flex items-center gap-2 text-ink-2">
+                    <Trash2 className="h-3.5 w-3.5 text-semantic-danger" strokeWidth={1.6} />
+                    <span className="font-medium text-ink">Trash</span>
+                    <span className="text-ink-3">
+                      Restore accidentally removed links anytime.
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    {selectedIds.size > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void handleRestoreIds(Array.from(selectedIds))}
+                        className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-accent-line bg-accent-muted px-3 font-medium text-accent-ink transition-colors hover:bg-accent hover:text-accent-fg"
+                      >
+                        <RotateCcw className="h-3 w-3" strokeWidth={1.8} />
+                        Restore ({selectedIds.size})
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={counts.trash === 0}
+                      onClick={handleEmptyTrash}
+                      className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-semantic-danger/30 bg-semantic-danger-muted px-3 font-medium text-semantic-danger transition-opacity hover:opacity-85 disabled:opacity-40"
+                    >
+                      <Trash2 className="h-3 w-3" strokeWidth={1.7} />
+                      Empty trash
+                    </button>
+                  </div>
+                </div>
+              )}
+              <div className="min-h-0 flex-1 overflow-auto">
               <table className="w-full min-w-[660px] border-collapse text-left text-[13px]">
                 <thead className="sticky top-0 z-10 border-b border-line bg-base/95 text-xs font-normal text-ink-3 backdrop-blur-sm">
                   <tr>
@@ -2035,7 +2190,21 @@ export default function App() {
                           </td>
 
                           <td className="px-4 text-right text-xs text-ink-3">
-                            {formatDateLabel(item.updatedAt)}
+                            {sidebarFilter === "trash" ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleRestoreIds([item.id]);
+                                }}
+                                className="inline-flex items-center gap-1 rounded-md border border-line-strong bg-card px-2 py-1 text-[11px] font-medium text-ink transition-colors hover:border-accent hover:text-accent-ink"
+                              >
+                                <RotateCcw className="h-3 w-3" strokeWidth={1.7} />
+                                Restore
+                              </button>
+                            ) : (
+                              formatDateLabel(item.updatedAt)
+                            )}
                           </td>
                         </tr>
                       );
@@ -2043,6 +2212,7 @@ export default function App() {
                   )}
                 </tbody>
               </table>
+              </div>
             </div>
           )}
 

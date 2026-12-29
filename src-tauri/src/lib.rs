@@ -6,6 +6,7 @@ pub mod storage;
 use engine::media::{self, MediaInfoResult, MediaToolsStatus};
 use engine::{ControlSignal, DownloadEngine, EngineConfig, ProbeResult};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,6 +32,49 @@ pub struct AppState {
     pub engine: Arc<DownloadEngine>,
     pub sys: Mutex<System>,
     pub tray_status: Arc<AtomicU8>,
+    pub pending_popup: Mutex<Option<bridge::BridgeDownloadPopupPayload>>,
+    pub pending_done: Mutex<Vec<DownloadRecord>>,
+    pub notified_done_ids: Mutex<HashSet<String>>,
+}
+
+#[tauri::command]
+fn get_pending_done(state: State<'_, AppState>) -> Vec<DownloadRecord> {
+    state.pending_done.lock().ok().map(|g| g.clone()).unwrap_or_default()
+}
+
+#[tauri::command]
+fn clear_pending_done(state: State<'_, AppState>) {
+    if let Ok(mut g) = state.pending_done.lock() {
+        g.clear();
+    }
+}
+
+#[tauri::command]
+fn close_done_window(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("done") {
+        let _ = win.hide();
+    }
+}
+
+#[tauri::command]
+fn get_pending_popup(
+    state: State<'_, AppState>,
+) -> Option<bridge::BridgeDownloadPopupPayload> {
+    state.pending_popup.lock().ok().and_then(|g| g.clone())
+}
+
+#[tauri::command]
+fn clear_pending_popup(state: State<'_, AppState>) {
+    if let Ok(mut g) = state.pending_popup.lock() {
+        *g = None;
+    }
+}
+
+#[tauri::command]
+fn close_popup_window(app: AppHandle) {
+    if let Some(win) = app.get_webview_window("popup") {
+        let _ = win.hide();
+    }
 }
 
 fn tray_bytes_for(status: u8, frame: u8) -> &'static [u8] {
@@ -308,12 +352,11 @@ fn list_downloads(state: State<'_, AppState>) -> Result<Vec<DownloadRecord>, Str
     state.db.list_downloads()
 }
 
-#[tauri::command]
-async fn start_download(
-    app: AppHandle,
-    state: State<'_, AppState>,
+pub async fn queue_direct_download_internal(
+    app: &AppHandle,
     request: StartDownloadRequest,
 ) -> Result<DownloadRecord, String> {
+    let state = app.state::<AppState>();
     let parsed = security::validate_http_url(&request.url).map_err(|e| e.to_string())?;
     let host = parsed.host_str().unwrap_or("unknown").to_string();
     let safe_name = security::sanitize_filename(&request.filename);
@@ -364,12 +407,14 @@ async fn start_download(
         scheduled_at: None,
         error_code: None,
         error_message: None,
+        deleted_at: None,
         created_at: now.clone(),
         updated_at: now,
     };
 
     state.db.insert_download(&record)?;
-    state.db.log_event(Some(&record.id), "added", "Download added by user.");
+    state.db.log_event(Some(&record.id), "added", "Download added.");
+    engine::emit_updated(app, &state.db, &record.id);
 
     if !request.start_paused {
         state
@@ -378,10 +423,16 @@ async fn start_download(
             .await?;
     }
 
-    Ok(state
-        .db
-        .get_download(&record.id)?
-        .unwrap_or(record))
+    Ok(state.db.get_download(&record.id)?.unwrap_or(record))
+}
+
+#[tauri::command]
+async fn start_download(
+    app: AppHandle,
+    _state: State<'_, AppState>,
+    request: StartDownloadRequest,
+) -> Result<DownloadRecord, String> {
+    queue_direct_download_internal(&app, request).await
 }
 
 #[tauri::command]
@@ -447,9 +498,80 @@ async fn pause_all_downloads(state: State<'_, AppState>) -> Result<usize, String
 }
 
 #[tauri::command]
-async fn remove_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
+async fn trash_download(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    delete_file: Option<bool>,
+) -> Result<(), String> {
+    let rec_opt = state.db.get_download(&id)?;
     let _ = state.engine.send_control(&id, ControlSignal::Cancel).await;
-    // Never delete completed files from disk when removing history (PRD Section 5.5).
+    if delete_file.unwrap_or(false) {
+        if let Some(rec) = rec_opt {
+            let dest = PathBuf::from(&rec.destination);
+            if dest.is_file() {
+                let _ = tokio::fs::remove_file(&dest).await;
+            }
+            let part = PathBuf::from(&rec.temp_path);
+            if part.is_file() {
+                let _ = tokio::fs::remove_file(&part).await;
+            }
+        }
+    }
+    state.db.soft_delete_download(&id)?;
+    engine::emit_updated(&app, &state.db, &id);
+    Ok(())
+}
+
+#[tauri::command]
+fn restore_download(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    state.db.restore_download(&id)?;
+    engine::emit_updated(&app, &state.db, &id);
+    Ok(())
+}
+
+#[tauri::command]
+async fn empty_trash(
+    state: State<'_, AppState>,
+    delete_files: Option<bool>,
+) -> Result<usize, String> {
+    if delete_files.unwrap_or(false) {
+        if let Ok(items) = state.db.list_trashed_records() {
+            for rec in items {
+                let dest = PathBuf::from(&rec.destination);
+                if dest.is_file() {
+                    let _ = tokio::fs::remove_file(&dest).await;
+                }
+                let part = PathBuf::from(&rec.temp_path);
+                if part.is_file() {
+                    let _ = tokio::fs::remove_file(&part).await;
+                }
+            }
+        }
+    }
+    state.db.empty_trash()
+}
+
+#[tauri::command]
+async fn remove_download(
+    state: State<'_, AppState>,
+    id: String,
+    delete_file: Option<bool>,
+) -> Result<(), String> {
+    let rec_opt = state.db.get_download(&id)?;
+    let _ = state.engine.send_control(&id, ControlSignal::Cancel).await;
+    if delete_file.unwrap_or(false) {
+        if let Some(rec) = rec_opt {
+            let dest = PathBuf::from(&rec.destination);
+            if dest.is_file() {
+                let _ = tokio::fs::remove_file(&dest).await;
+            }
+            let part = PathBuf::from(&rec.temp_path);
+            if part.is_file() {
+                let _ = tokio::fs::remove_file(&part).await;
+            }
+        }
+    }
     state.db.delete_download(&id)
 }
 
@@ -507,12 +629,13 @@ pub struct StartMediaDownloadRequest {
     pub format_id: Option<String>,
 }
 
-#[tauri::command]
-async fn start_media_download(
-    app: AppHandle,
-    state: State<'_, AppState>,
+/// Shared helper called by both Tauri command `start_media_download` and the
+/// loopback HTTP bridge `/api/media/download` (1-click "Best quality" from browser).
+pub async fn queue_media_download_internal(
+    app: &AppHandle,
     request: StartMediaDownloadRequest,
 ) -> Result<DownloadRecord, String> {
+    let state = app.state::<AppState>();
     let parsed = security::validate_http_url(&request.url).map_err(|e| e.to_string())?;
     let host = parsed.host_str().unwrap_or("unknown").to_string();
     let safe_name = security::sanitize_filename(&request.filename);
@@ -556,12 +679,14 @@ async fn start_media_download(
         scheduled_at: None,
         error_code: None,
         error_message: None,
+        deleted_at: None,
         created_at: now.clone(),
         updated_at: now,
     };
 
     state.db.insert_download(&record)?;
     state.db.log_event(Some(&record.id), "added", "Media download queued via yt-dlp.");
+    engine::emit_updated(app, &state.db, &record.id);
 
     let db = state.db.clone();
     let app_clone = app.clone();
@@ -579,6 +704,15 @@ async fn start_media_download(
     });
 
     Ok(record)
+}
+
+#[tauri::command]
+async fn start_media_download(
+    app: AppHandle,
+    _state: State<'_, AppState>,
+    request: StartMediaDownloadRequest,
+) -> Result<DownloadRecord, String> {
+    queue_media_download_internal(&app, request).await
 }
 
 #[tauri::command]
@@ -889,6 +1023,9 @@ pub fn run() {
                 engine,
                 sys: Mutex::new(sys),
                 tray_status: tray_status.clone(),
+                pending_popup: Mutex::new(None),
+                pending_done: Mutex::new(Vec::new()),
+                notified_done_ids: Mutex::new(HashSet::new()),
             });
             bridge::spawn_bridge_server(app.handle().clone());
             bridge::spawn_http_bridge_server(app.handle().clone());
@@ -975,6 +1112,15 @@ pub fn run() {
             cancel_download,
             pause_all_downloads,
             remove_download,
+            trash_download,
+            restore_download,
+            empty_trash,
+            get_pending_popup,
+            clear_pending_popup,
+            close_popup_window,
+            get_pending_done,
+            clear_pending_done,
+            close_done_window,
             update_download_category,
             update_download_priority,
             update_queue_order,

@@ -1222,7 +1222,7 @@ async function runSingleStreamDownload(record, resume, ctx) {
 // ---------- Real yt-dlp Media Format Check & Download ----------
 function checkCommand(cmd, args) {
   return new Promise((resolve) => {
-    execFile(cmd, args, { timeout: 5000 }, (err, stdout) => {
+    execFile(cmd, args, { timeout: 5000, windowsHide: true }, (err, stdout) => {
       if (err) return resolve({ available: false, version: null });
       const firstLine = String(stdout || "").trim().split(/\r?\n/)[0] || null;
       resolve({ available: true, version: firstLine });
@@ -1327,7 +1327,7 @@ function fetchMediaFormats(rawUrl) {
     execFile(
       "yt-dlp",
       ["-J", "--no-playlist", "--no-warnings", "--js-runtimes", "node", "--", parsed.toString()],
-      { timeout: 30000, maxBuffer: 20 * 1024 * 1024 },
+      { timeout: 30000, maxBuffer: 20 * 1024 * 1024, windowsHide: true },
       (err, stdout, stderr) => {
         if (err) {
           return resolve({
@@ -1572,7 +1572,7 @@ function runMediaDownload(record, formatId) {
   }
   args.push("--", record.url);
 
-  const proc = spawn("yt-dlp", args);
+  const proc = spawn("yt-dlp", args, { windowsHide: true });
   ctx.proc = proc;
 
   let buffer = "";
