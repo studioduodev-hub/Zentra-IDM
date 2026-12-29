@@ -6,6 +6,12 @@
   const ANCHOR_ID = "zentra-yt-overlay-root";
 
   const PRESET_OPTIONS = [
+    { label: "8K (4320p) 60fps", ext: "mp4", formatId: "bestvideo[height<=4320][fps>=50]+bestaudio/best", badge: "8K", isAudio: false },
+    { label: "8K (4320p)", ext: "mp4", formatId: "bestvideo[height<=4320]+bestaudio/best", badge: "8K", isAudio: false },
+    { label: "4K (2160p) 60fps", ext: "mp4", formatId: "bestvideo[height<=2160][fps>=50]+bestaudio/best", badge: "4K", isAudio: false },
+    { label: "4K (2160p)", ext: "mp4", formatId: "bestvideo[height<=2160]+bestaudio/best", badge: "4K", isAudio: false },
+    { label: "2K (1440p) 60fps", ext: "mp4", formatId: "bestvideo[height<=1440][fps>=50]+bestaudio/best", badge: "2K", isAudio: false },
+    { label: "2K (1440p)", ext: "mp4", formatId: "bestvideo[height<=1440]+bestaudio/best", badge: "2K", isAudio: false },
     { label: "1080p 60fps", ext: "mp4", formatId: "bestvideo[height<=1080][fps>=50]+bestaudio/best", badge: "FHD", isAudio: false },
     { label: "1080p", ext: "mp4", formatId: "bestvideo[height<=1080]+bestaudio/best", badge: "FHD", isAudio: false },
     { label: "720p 60fps", ext: "mp4", formatId: "bestvideo[height<=720][fps>=50]+bestaudio/best", badge: "HD", isAudio: false },
@@ -149,8 +155,8 @@
       bestRow.className = "zt-dd-item";
       bestRow.innerHTML = `
         <span class="zt-dd-left" style="flex-direction:column;align-items:flex-start;gap:1px;">
-          <span class="zt-dd-label" style="font-weight:600;">Best quality</span>
-          <span style="font-size:11px;opacity:0.68;">Download now, without waiting</span>
+          <span class="zt-dd-label" style="font-weight:600;">Best quality (Auto max)</span>
+          <span style="font-size:11px;opacity:0.68;">Highest available (8K / 4K / 60fps)</span>
         </span>
         <span class="zt-dd-badge">MAX</span>
       `;
@@ -164,7 +170,7 @@
             type: "START_MEDIA_DIRECT",
             url: window.location.href,
             filename: `${title}.mp4`,
-            formatId: "",
+            formatId: "bestvideo+bestaudio/best",
             category: "videos",
             estimatedBytes: null,
           },

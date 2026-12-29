@@ -980,6 +980,48 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
 }
 
 #[tauri::command]
+fn open_download_file(path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    if !p.exists() {
+        return Err("File not found on disk.".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // Use cmd /C start "" "<file>" with CREATE_NO_WINDOW so images open in Photos,
+        // videos play in Media Player, PDFs open in reader, installers launch directly.
+        let clean = p.to_string_lossy().to_string();
+        let clean_no_prefix = clean.strip_prefix(r"\\?\").unwrap_or(&clean);
+        let escaped = clean_no_prefix.replace('"', r#"\""#);
+        std::process::Command::new("cmd")
+            .raw_arg(format!(r#"/C start "" "{escaped}""#))
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Could not open file: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&p)
+            .spawn()
+            .map_err(|e| format!("Could not open file: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&p)
+            .spawn()
+            .map_err(|e| format!("Could not open file: {e}"))?;
+        return Ok(());
+    }
+}
+
+#[tauri::command]
 fn open_download_folder(path: String) -> Result<(), String> {
     let p = PathBuf::from(&path);
     let target_dir = if p.is_dir() {
@@ -1207,6 +1249,7 @@ pub fn run() {
             check_media_tools,
             fetch_media_formats,
             start_media_download,
+            open_download_file,
             open_download_folder,
             get_autostart,
             set_autostart,

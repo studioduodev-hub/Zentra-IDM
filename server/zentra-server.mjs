@@ -1387,7 +1387,7 @@ function fetchMediaFormats(rawUrl) {
                 videoMap.set(key, {
                   formatId: hasAudio
                     ? f.format_id
-                    : `${f.format_id}+bestaudio[ext=m4a]/bestvideo[height<=${height}]+bestaudio/best`,
+                    : `${f.format_id}+bestaudio[ext=m4a]/${f.format_id}+bestaudio/bestvideo[height<=${height}]+bestaudio/best`,
                   ext: "mp4",
                   label: qualityLabel,
                   height,
@@ -1449,8 +1449,8 @@ function fetchMediaFormats(rawUrl) {
             thumbnail: json.thumbnail || null,
             host: parsed.host,
             durationSec: duration || null,
-            formats: formats.slice(0, 12),
-            audioFormats: uniqueAudio.slice(0, 6),
+            formats: formats.slice(0, 40),
+            audioFormats: uniqueAudio.slice(0, 12),
             error: null,
           });
         } catch {
@@ -1481,7 +1481,16 @@ function isMediaPageUrl(rawUrl) {
       h.endsWith("twitter.com") ||
       h.endsWith("x.com") ||
       h.endsWith("soundcloud.com") ||
-      h.endsWith("reddit.com")
+      h.endsWith("reddit.com") ||
+      h.endsWith("redd.it") ||
+      h.endsWith("twitch.tv") ||
+      h.endsWith("bilibili.com") ||
+      h.endsWith("rumble.com") ||
+      h.endsWith("threads.net") ||
+      h.endsWith("bandcamp.com") ||
+      h.endsWith("mixcloud.com") ||
+      h.endsWith("kick.com") ||
+      h.endsWith("streamable.com")
     );
   } catch {
     return false;

@@ -62,6 +62,13 @@ interface FormatChoice {
 }
 
 const PRESET_VIDEO: FormatChoice[] = [
+  { id: "v_best", label: "Best available (Auto max)", detail: "Highest resolution & FPS", ext: "mp4", formatId: "bestvideo+bestaudio/best", height: null },
+  { id: "v4320_60", label: "8K (4320p) 60fps", detail: "Ultra HD · 60fps", ext: "mp4", formatId: "bestvideo[height<=4320][fps>=50]+bestaudio/best", height: 4320 },
+  { id: "v4320", label: "8K (4320p)", detail: "Ultra HD · MP4", ext: "mp4", formatId: "bestvideo[height<=4320]+bestaudio/best", height: 4320 },
+  { id: "v2160_60", label: "4K (2160p) 60fps", detail: "Ultra HD · 60fps", ext: "mp4", formatId: "bestvideo[height<=2160][fps>=50]+bestaudio/best", height: 2160 },
+  { id: "v2160", label: "4K (2160p)", detail: "Ultra HD · MP4", ext: "mp4", formatId: "bestvideo[height<=2160]+bestaudio/best", height: 2160 },
+  { id: "v1440_60", label: "2K (1440p) 60fps", detail: "QHD · 60fps", ext: "mp4", formatId: "bestvideo[height<=1440][fps>=50]+bestaudio/best", height: 1440 },
+  { id: "v1440", label: "2K (1440p)", detail: "QHD · MP4", ext: "mp4", formatId: "bestvideo[height<=1440]+bestaudio/best", height: 1440 },
   { id: "v1080_60", label: "1080p 60fps", detail: "Full HD · 60fps", ext: "mp4", formatId: "bestvideo[height<=1080][fps>=50]+bestaudio/best", height: 1080 },
   { id: "v1080", label: "1080p", detail: "Full HD · MP4", ext: "mp4", formatId: "bestvideo[height<=1080]+bestaudio/best", height: 1080 },
   { id: "v720", label: "720p", detail: "HD · MP4", ext: "mp4", formatId: "bestvideo[height<=720]+bestaudio/best", height: 720 },
@@ -129,7 +136,7 @@ export const ConfirmPopupModal: React.FC<ConfirmPopupModalProps> = ({
   const [laterOpen, setLaterOpen] = useState(false);
   const [loadingInfo, setLoadingInfo] = useState(false);
   const [mediaInfo, setMediaInfo] = useState<MediaInfoResult | null>(null);
-  const [selectedId, setSelectedId] = useState<string>("v1080");
+  const [selectedId, setSelectedId] = useState<string>("v_best");
 
   useEffect(() => {
     if (!request) return;
@@ -144,18 +151,26 @@ export const ConfirmPopupModal: React.FC<ConfirmPopupModalProps> = ({
     setLaterOpen(false);
     setMediaInfo(null);
 
+    const ql = request.qualityLabel || "";
+    const wants60 = ql.includes("60fps");
     if (isAudio) {
       setSelectedId("mp3");
-    } else if (request.qualityLabel.includes("720")) {
+    } else if (ql.includes("4320") || ql.includes("8K")) {
+      setSelectedId(wants60 ? "v4320_60" : "v4320");
+    } else if (ql.includes("2160") || ql.includes("4K")) {
+      setSelectedId(wants60 ? "v2160_60" : "v2160");
+    } else if (ql.includes("1440") || ql.includes("2K")) {
+      setSelectedId(wants60 ? "v1440_60" : "v1440");
+    } else if (ql.includes("1080")) {
+      setSelectedId(wants60 ? "v1080_60" : "v1080");
+    } else if (ql.includes("720")) {
       setSelectedId("v720");
-    } else if (request.qualityLabel.includes("480")) {
+    } else if (ql.includes("480")) {
       setSelectedId("v480");
-    } else if (request.qualityLabel.includes("360")) {
+    } else if (ql.includes("360")) {
       setSelectedId("v360");
-    } else if (request.qualityLabel.includes("60fps")) {
-      setSelectedId("v1080_60");
     } else {
-      setSelectedId("v1080");
+      setSelectedId("v_best");
     }
 
     if (request.isMedia && backendMode !== "none") {
@@ -168,12 +183,17 @@ export const ConfirmPopupModal: React.FC<ConfirmPopupModalProps> = ({
           if (info.valid) {
             if (info.title) setFileStem(info.title);
             if (info.durationSec) setClipEnd(formatDuration(info.durationSec));
-            if (!isAudio && info.formats.length > 0) {
-              const targetH = request.qualityLabel.match(/(\d{3,4})p/)?.[1];
+            const videoOpts = info.formats.filter((f) => f.hasVideo);
+            if (!isAudio && videoOpts.length > 0) {
+              const targetH = ql.match(/(\d{3,4})p/)?.[1];
               const match = targetH
-                ? info.formats.find((f) => String(f.height) === targetH)
+                ? videoOpts.find(
+                    (f) =>
+                      String(f.height) === targetH &&
+                      (!wants60 || (f.fps ?? 0) >= 50)
+                  ) || videoOpts.find((f) => String(f.height) === targetH)
                 : null;
-              setSelectedId((match || info.formats[0]).formatId);
+              setSelectedId((match || videoOpts[0]).formatId);
             }
           }
         })
@@ -317,17 +337,31 @@ export const ConfirmPopupModal: React.FC<ConfirmPopupModalProps> = ({
   }
 
   // Full Zentra App "Download video" dialog (runs cleanly inside Zentra, NOT on YouTube!)
+  const detectedVideos = mediaInfo?.valid
+    ? mediaInfo.formats.filter((f) => f.hasVideo)
+    : [];
   const liveVideoList: FormatChoice[] =
-    mediaInfo?.valid && mediaInfo.formats.length > 0
-      ? mediaInfo.formats.map((f) => ({
-          id: f.formatId,
-          label: f.label || f.formatId,
-          detail: f.ext.toUpperCase(),
-          ext: f.ext || "mp4",
-          formatId: f.formatId,
-          height: f.height,
-          filesize: f.filesize,
-        }))
+    detectedVideos.length > 0
+      ? [
+          {
+            id: "v_best",
+            label: "Best available (Auto max)",
+            detail: "Highest resolution & FPS",
+            ext: "mp4",
+            formatId: "bestvideo+bestaudio/best",
+            height: detectedVideos[0]?.height ?? null,
+            filesize: detectedVideos[0]?.filesize ?? null,
+          },
+          ...detectedVideos.map((f) => ({
+            id: f.formatId,
+            label: f.label || f.formatId,
+            detail: `${f.ext.toUpperCase()}${f.fps && f.fps >= 50 ? ` · ${f.fps}fps` : ""}`,
+            ext: f.ext || "mp4",
+            formatId: f.formatId,
+            height: f.height,
+            filesize: f.filesize,
+          })),
+        ]
       : PRESET_VIDEO;
 
   const firstAudioSize = mediaInfo?.audioFormats?.[0]?.filesize ?? null;
@@ -431,7 +465,7 @@ export const ConfirmPopupModal: React.FC<ConfirmPopupModalProps> = ({
                     type="button"
                     onClick={() => {
                       setMediaKind(k);
-                      setSelectedId(k === "audio" ? "mp3" : liveVideoList[0]?.id || "v1080");
+                      setSelectedId(k === "audio" ? "mp3" : liveVideoList[0]?.id || "v_best");
                     }}
                     className={`h-8 rounded-[9px] text-xs font-medium transition-[background-color,color,box-shadow] duration-150 ${
                       active

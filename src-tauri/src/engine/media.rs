@@ -35,6 +35,8 @@ pub struct MediaFormatOption {
     pub ext: String,
     pub label: String,
     pub height: Option<u64>,
+    #[serde(default)]
+    pub fps: Option<u64>,
     pub filesize: Option<u64>,
     pub has_video: bool,
     pub has_audio: bool,
@@ -269,10 +271,36 @@ pub async fn fetch_media_formats(raw_url: &str) -> MediaInfoResult {
     });
     let duration_sec = json.get("duration").and_then(|v| v.as_f64());
 
-    let mut formats = Vec::new();
+    let mut video_map: std::collections::HashMap<(u64, bool), (i64, MediaFormatOption)> =
+        std::collections::HashMap::new();
+    let mut audio_formats: Vec<(u64, MediaFormatOption)> = Vec::new();
+    let mut best_audio_size: u64 = 0;
+
     if let Some(arr) = json.get("formats").and_then(|v| v.as_array()) {
+        // First pass: estimate best audio stream size for merged video-only options.
         for f in arr {
-            let format_id = match f.get("format_id").and_then(|v| v.as_str()) {
+            let vcodec = f.get("vcodec").and_then(|v| v.as_str()).unwrap_or("none");
+            let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
+            if vcodec == "none" && acodec != "none" {
+                let sz = f
+                    .get("filesize")
+                    .and_then(|v| v.as_u64())
+                    .or_else(|| f.get("filesize_approx").and_then(|v| v.as_u64()))
+                    .or_else(|| {
+                        let abr = f.get("abr").and_then(|v| v.as_f64())?;
+                        let dur = duration_sec?;
+                        Some(((abr * 1000.0 / 8.0) * dur).max(0.0) as u64)
+                    })
+                    .unwrap_or(0);
+                if sz > best_audio_size {
+                    best_audio_size = sz;
+                }
+            }
+        }
+
+        // Second pass: collect deduplicated video resolutions (uncapped: 8K/4K/2K/1080p/...) + audio.
+        for f in arr {
+            let raw_id = match f.get("format_id").and_then(|v| v.as_str()) {
                 Some(s) => s.to_string(),
                 None => continue,
             };
@@ -285,34 +313,122 @@ pub async fn fetch_media_formats(raw_url: &str) -> MediaInfoResult {
             let acodec = f.get("acodec").and_then(|v| v.as_str()).unwrap_or("none");
             let has_video = vcodec != "none";
             let has_audio = acodec != "none";
+            if !has_video && !has_audio {
+                continue; // skip storyboards / mhtml manifests
+            }
+
             let height = f.get("height").and_then(|v| v.as_u64());
-            let filesize = f
+            let fps = f
+                .get("fps")
+                .and_then(|v| v.as_f64())
+                .filter(|v| *v > 0.0)
+                .map(|v| v.round() as u64);
+            let raw_size = f
                 .get("filesize")
                 .and_then(|v| v.as_u64())
-                .or_else(|| f.get("filesize_approx").and_then(|v| v.as_u64()));
+                .or_else(|| f.get("filesize_approx").and_then(|v| v.as_u64()))
+                .or_else(|| {
+                    let tbr = f.get("tbr").and_then(|v| v.as_f64())?;
+                    let dur = duration_sec?;
+                    Some(((tbr * 1000.0 / 8.0) * dur).max(0.0) as u64)
+                });
 
-            let label = match (has_video, has_audio, height) {
-                (true, true, Some(h)) => format!("{h}p ({ext})"),
-                (true, false, Some(h)) => format!("{h}p video-only ({ext})"),
-                (false, true, _) => format!("Audio only ({ext})"),
-                _ => format!("{format_id} ({ext})"),
-            };
+            if has_video {
+                if let Some(h) = height {
+                    let is_high_fps = fps.map(|v| v >= 50).unwrap_or(false);
+                    let fps_suffix = if is_high_fps {
+                        format!(" {}fps", fps.unwrap_or(60))
+                    } else {
+                        String::new()
+                    };
+                    let label = if h >= 4320 {
+                        format!("8K ({h}p{fps_suffix})")
+                    } else if h >= 2160 {
+                        format!("4K ({h}p{fps_suffix})")
+                    } else if h >= 1440 {
+                        format!("2K ({h}p{fps_suffix})")
+                    } else {
+                        format!("{h}p{fps_suffix}")
+                    };
+                    let total_est = if has_audio {
+                        raw_size
+                    } else {
+                        raw_size.map(|sz| sz.saturating_add(best_audio_size))
+                    };
+                    let merge_format_id = if has_audio {
+                        raw_id
+                    } else {
+                        format!("{raw_id}+bestaudio[ext=m4a]/{raw_id}+bestaudio/bestvideo[height<={h}]+bestaudio/best")
+                    };
+                    let score = (if ext == "mp4" { 100 } else { 0 })
+                        + (if has_audio { 25 } else { 0 })
+                        + (if total_est.is_some() { 10 } else { 0 })
+                        + fps.unwrap_or(0) as i64;
 
-            formats.push(MediaFormatOption {
-                format_id,
-                ext,
-                label,
-                height,
-                filesize,
-                has_video,
-                has_audio,
-            });
+                    let key = (h, is_high_fps);
+                    let should_replace = match video_map.get(&key) {
+                        Some((prev_score, _)) => score > *prev_score,
+                        None => true,
+                    };
+                    if should_replace {
+                        video_map.insert(
+                            key,
+                            (
+                                score,
+                                MediaFormatOption {
+                                    format_id: merge_format_id,
+                                    ext: "mp4".to_string(),
+                                    label,
+                                    height: Some(h),
+                                    fps,
+                                    filesize: total_est,
+                                    has_video: true,
+                                    has_audio: true,
+                                },
+                            ),
+                        );
+                    }
+                }
+            } else {
+                let abr = f.get("abr").and_then(|v| v.as_f64()).unwrap_or(0.0).round() as u64;
+                let label = if abr > 0 {
+                    format!("Audio · {} · {} kbps", ext.to_uppercase(), abr)
+                } else {
+                    format!("Audio only ({})", ext.to_uppercase())
+                };
+                audio_formats.push((
+                    abr,
+                    MediaFormatOption {
+                        format_id: raw_id,
+                        ext: if ext == "webm" { "mp3".to_string() } else { ext },
+                        label,
+                        height: None,
+                        fps: None,
+                        filesize: raw_size,
+                        has_video: false,
+                        has_audio: true,
+                    },
+                ));
+            }
         }
     }
 
-    // Keep list concise: prioritize highest heights + audio options
-    formats.reverse();
-    formats.truncate(16);
+    let mut formats: Vec<MediaFormatOption> = video_map.into_values().map(|(_, opt)| opt).collect();
+    formats.sort_by(|a, b| {
+        b.height
+            .unwrap_or(0)
+            .cmp(&a.height.unwrap_or(0))
+            .then_with(|| b.fps.unwrap_or(0).cmp(&a.fps.unwrap_or(0)))
+            .then_with(|| b.filesize.unwrap_or(0).cmp(&a.filesize.unwrap_or(0)))
+    });
+    // Keep all standard & ultra-HD resolutions (8K/4K/2K/1080p/720p/480p/360p/240p/144p + 60fps).
+    formats.truncate(32);
+
+    audio_formats.sort_by(|a, b| b.0.cmp(&a.0));
+    audio_formats.truncate(6);
+    for (_, a) in audio_formats {
+        formats.push(a);
+    }
 
     MediaInfoResult {
         valid: true,

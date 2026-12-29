@@ -68,7 +68,16 @@ function isMediaUrl(rawUrl: string): boolean {
       h.endsWith("twitter.com") ||
       h.endsWith("x.com") ||
       h.endsWith("soundcloud.com") ||
-      h.endsWith("reddit.com")
+      h.endsWith("reddit.com") ||
+      h.endsWith("redd.it") ||
+      h.endsWith("twitch.tv") ||
+      h.endsWith("bilibili.com") ||
+      h.endsWith("rumble.com") ||
+      h.endsWith("threads.net") ||
+      h.endsWith("bandcamp.com") ||
+      h.endsWith("mixcloud.com") ||
+      h.endsWith("kick.com") ||
+      h.endsWith("streamable.com")
     );
   } catch {
     return false;

@@ -105,7 +105,7 @@ export default function PopupApp() {
     setFileStem(stripExt(request.filename) || "download");
     const isAudio = request.category === "music";
     setMediaKind(isAudio ? "audio" : "video");
-    setSelectedFormatId(request.formatId || "");
+    setSelectedFormatId(request.formatId || "bestvideo+bestaudio/best");
     setMediaInfo(null);
 
     if (request.isMedia) {
@@ -117,9 +117,9 @@ export default function PopupApp() {
           setMediaInfo(info);
           if (info.valid) {
             if (info.title) setFileStem(info.title);
-            if (!isAudio && info.formats.length > 0 && !request.formatId) {
-              const firstVid = info.formats.find((f) => f.hasVideo) || info.formats[0];
-              setSelectedFormatId(firstVid.formatId);
+            const videos = info.formats.filter((f) => f.hasVideo);
+            if (!isAudio && videos.length > 0 && (!request.formatId || request.formatId === "bestvideo+bestaudio/best")) {
+              setSelectedFormatId(videos[0].formatId);
             }
           } else if (info.error) {
             setErrorMsg(info.error);
@@ -308,7 +308,23 @@ export default function PopupApp() {
                       Reading available formats…
                     </div>
                   ) : visibleFormats.length > 0 ? (
-                    <div className="max-h-36 divide-y divide-line overflow-y-auto">
+                    <div className="max-h-44 divide-y divide-line overflow-y-auto">
+                      {mediaKind === "video" && (
+                        <button
+                          type="button"
+                          onClick={() => setSelectedFormatId("bestvideo+bestaudio/best")}
+                          className={`flex w-full items-center justify-between px-3.5 py-2 text-left text-xs transition-colors ${
+                            selectedFormatId === "bestvideo+bestaudio/best"
+                              ? "bg-accent-muted text-accent-ink"
+                              : "text-ink-2 hover:bg-raised"
+                          }`}
+                        >
+                          <span className="font-medium">Best available (Auto max)</span>
+                          <span className="rounded bg-accent-muted px-1.5 py-0.5 font-mono text-[10px] font-semibold text-accent-ink">
+                            MAX
+                          </span>
+                        </button>
+                      )}
                       {visibleFormats.map((f) => {
                         const active = selectedFormatId === f.formatId;
                         return (
@@ -320,7 +336,14 @@ export default function PopupApp() {
                               active ? "bg-accent-muted text-accent-ink" : "text-ink-2 hover:bg-raised"
                             }`}
                           >
-                            <span className="font-medium">{f.label}</span>
+                            <span className="flex items-center gap-1.5 font-medium">
+                              <span>{f.label}</span>
+                              {f.fps && f.fps >= 50 && !f.label.includes("fps") && (
+                                <span className="rounded bg-raised px-1 py-0.5 font-mono text-[10px] text-ink-3">
+                                  {f.fps}fps
+                                </span>
+                              )}
+                            </span>
                             <span className="font-mono text-[11px] tabular-nums text-ink-3">
                               {f.filesize ? formatBytes(f.filesize) : f.ext.toUpperCase()}
                             </span>

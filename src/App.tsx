@@ -1059,8 +1059,25 @@ export default function App() {
       return;
     }
 
-    // Normal views → soft-delete to Trash with optional file deletion checkbox
-    if (settings.confirmBeforeDelete || deleteFiles) {
+    // "Delete with files..." bypasses Trash and deletes permanently immediately.
+    if (deleteFiles) {
+      setConfirmAction({
+        title:
+          ids.length === 1
+            ? "Delete file permanently?"
+            : `Delete ${ids.length} files permanently?`,
+        description:
+          "This permanently removes the entry and deletes the file(s) from disk. It will NOT go to Trash and cannot be undone.",
+        confirmLabel: "Delete permanently",
+        tone: "danger",
+        items: targetNames,
+        onConfirm: () => executeRemoveIds(ids, true),
+      });
+      return;
+    }
+
+    // Normal "Delete" → soft-delete to Trash so links can be restored anytime.
+    if (settings.confirmBeforeDelete) {
       setConfirmAction({
         title:
           ids.length === 1
@@ -1069,11 +1086,9 @@ export default function App() {
         description:
           "You can restore deleted download links anytime from the Trash folder.",
         confirmLabel: "Move to trash",
-        tone: "danger",
+        tone: "warning",
         items: targetNames,
-        checkboxLabel: "Also delete the downloaded files from disk",
-        defaultChecked: deleteFiles,
-        onConfirm: (checked) => executeTrashIds(ids, Boolean(checked)),
+        onConfirm: () => executeTrashIds(ids, false),
       });
       return;
     }

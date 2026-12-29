@@ -183,6 +183,7 @@ export interface MediaFormatOption {
   ext: string;
   label: string;
   height?: number | null;
+  fps?: number | null;
   filesize?: number | null;
   hasVideo: boolean;
   hasAudio: boolean;

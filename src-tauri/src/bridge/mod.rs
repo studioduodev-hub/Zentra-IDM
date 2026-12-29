@@ -107,7 +107,7 @@ pub fn show_complete_popup(app: &AppHandle, record: crate::storage::DownloadReco
         WebviewUrl::App("index.html?window=done".into()),
     )
     .title("Zentra — Download Complete")
-    .inner_size(520.0, 236.0)
+    .inner_size(620.0, 296.0)
     .resizable(false)
     .decorations(false)
     .always_on_top(true)

@@ -404,7 +404,7 @@ export async function apiOpenFile(mode: BackendMode, path: string): Promise<void
       throw new Error(err.error || "File not found on disk");
     }
   } else if (mode === "tauri") {
-    await invoke("open_download_folder", { path });
+    await invoke("open_download_file", { path });
   }
 }
 

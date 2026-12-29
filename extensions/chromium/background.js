@@ -7,7 +7,13 @@
 
 const NATIVE_HOST_NAME = "app.zentra.desktop";
 const LOCAL_SERVER_URL = "http://127.0.0.1:49322";
+const CONTEXT_PARENT_ID = "zentra-menu-root";
 const CONTEXT_MENU_ID = "zentra-send-link";
+const CONTEXT_PAGE_VIDEO_ID = "zentra-page-video";
+const CONTEXT_ALL_IMAGES_ID = "zentra-all-images";
+const CONTEXT_ALL_VIDEOS_ID = "zentra-all-videos";
+const CONTEXT_ALL_LINKS_ID = "zentra-all-links";
+const CONTEXT_TOGGLE_CAPTURE_ID = "zentra-toggle-capture";
 
 const DEFAULT_PREFS = {
   autoCapture: true, // IDM-style automatic capture ON by default (images, installers, docs, models, etc.)
@@ -208,14 +214,287 @@ async function handoffUrl(rawUrl, suggestedFilename = "") {
   return result;
 }
 
-chrome.runtime.onInstalled.addListener(() => {
+function buildContextMenus(autoCaptureEnabled = true) {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
+      id: CONTEXT_PARENT_ID,
+      title: "Zentra Download Manager",
+      contexts: ["page", "link", "image", "video", "audio"],
+    });
+    chrome.contextMenus.create({
       id: CONTEXT_MENU_ID,
+      parentId: CONTEXT_PARENT_ID,
       title: "Download with Zentra",
-      contexts: ["link", "image", "video", "audio", "page"],
+      contexts: ["link", "image", "video", "audio"],
+    });
+    chrome.contextMenus.create({
+      id: CONTEXT_PAGE_VIDEO_ID,
+      parentId: CONTEXT_PARENT_ID,
+      title: "Download this page video (Auto max)",
+      contexts: ["page", "video", "audio"],
+    });
+    chrome.contextMenus.create({
+      id: "zentra-sep-batch",
+      parentId: CONTEXT_PARENT_ID,
+      type: "separator",
+      contexts: ["page", "link", "image", "video", "audio"],
+    });
+    chrome.contextMenus.create({
+      id: CONTEXT_ALL_IMAGES_ID,
+      parentId: CONTEXT_PARENT_ID,
+      title: "Download all images on this page",
+      contexts: ["page", "image"],
+    });
+    chrome.contextMenus.create({
+      id: CONTEXT_ALL_VIDEOS_ID,
+      parentId: CONTEXT_PARENT_ID,
+      title: "Download all videos on this page",
+      contexts: ["page", "video", "audio"],
+    });
+    chrome.contextMenus.create({
+      id: CONTEXT_ALL_LINKS_ID,
+      parentId: CONTEXT_PARENT_ID,
+      title: "Download all links on this page",
+      contexts: ["page", "link"],
+    });
+    chrome.contextMenus.create({
+      id: "zentra-sep-prefs",
+      parentId: CONTEXT_PARENT_ID,
+      type: "separator",
+      contexts: ["page", "link", "image", "video", "audio"],
+    });
+    chrome.contextMenus.create({
+      id: CONTEXT_TOGGLE_CAPTURE_ID,
+      parentId: CONTEXT_PARENT_ID,
+      title: autoCaptureEnabled ? "Auto-capture: ON ✓" : "Auto-capture: OFF",
+      contexts: ["page", "link", "image", "video", "audio"],
     });
   });
+}
+
+function updateToggleMenuTitle(enabled) {
+  try {
+    chrome.contextMenus.update(
+      CONTEXT_TOGGLE_CAPTURE_ID,
+      { title: enabled ? "Auto-capture: ON ✓" : "Auto-capture: OFF" },
+      () => { void chrome.runtime.lastError; }
+    );
+  } catch {}
+}
+
+function sanitizeBatchFilename(raw, fallbackExt = "") {
+  let clean = String(raw || "")
+    .split("?")[0]
+    .split("#")[0]
+    .replace(/[<>:"/\\|?*]+/g, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 140);
+  if (!clean) clean = fallbackExt ? `download.${fallbackExt}` : "download";
+  if (fallbackExt && !/\.[a-zA-Z0-9]{2,5}$/.test(clean)) {
+    clean = `${clean}.${fallbackExt}`;
+  }
+  return clean;
+}
+
+function isMediaPageLikeUrl(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    const h = u.hostname.toLowerCase();
+    const p = u.pathname.toLowerCase();
+    if (
+      h === "youtu.be" ||
+      h.endsWith("youtube.com") ||
+      h.endsWith("tiktok.com") ||
+      h.endsWith("vimeo.com") ||
+      h.endsWith("dailymotion.com") ||
+      h.endsWith("twitch.tv") ||
+      h.endsWith("fb.watch") ||
+      h.endsWith("soundcloud.com") ||
+      h.endsWith("bilibili.com") ||
+      h.endsWith("rumble.com") ||
+      h.endsWith("streamable.com")
+    ) {
+      return true;
+    }
+    if (h.endsWith("instagram.com") && (p.startsWith("/reel") || p.startsWith("/p/"))) return true;
+    if ((h.endsWith("x.com") || h.endsWith("twitter.com")) && p.includes("/status/")) return true;
+    if (h.endsWith("facebook.com") && (p.includes("/reel") || p.includes("/videos/") || p.includes("/watch"))) return true;
+    if (h.endsWith("reddit.com") && p.includes("/comments/")) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function scanActiveTab(tabId, mode) {
+  if (!tabId || !chrome.scripting) return [];
+  try {
+    const [{ result } = {}] = await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (scanMode) => {
+        const seen = new Set();
+        const items = [];
+        const push = (url, filename, category, isMedia = false) => {
+          if (!url || typeof url !== "string") return;
+          const trimmed = url.trim();
+          if (!/^https?:\/\//i.test(trimmed)) return;
+          try {
+            const u = new URL(trimmed);
+            const h = u.hostname.toLowerCase();
+            if (h === "localhost" || h === "127.0.0.1" || h === "::1") return;
+            const norm = u.toString();
+            if (seen.has(norm)) return;
+            seen.add(norm);
+            items.push({ url: norm, filename: filename || "", category, isMedia });
+          } catch {}
+        };
+
+        const nameFromUrl = (raw) => {
+          try {
+            const seg = new URL(raw).pathname.split("/").pop() || "";
+            return decodeURIComponent(seg.split("?")[0]).slice(0, 120);
+          } catch {
+            return "";
+          }
+        };
+
+        if (scanMode === "images") {
+          for (const img of document.querySelectorAll("img")) {
+            const w = img.naturalWidth || img.width || 0;
+            const h = img.naturalHeight || img.height || 0;
+            if (w > 0 && h > 0 && w < 100 && h < 100) continue; // skip tiny icons/avatars
+            let bestUrl = img.currentSrc || img.src || "";
+            if (img.srcset) {
+              const parts = img.srcset
+                .split(",")
+                .map((s) => s.trim().split(/\s+/))
+                .filter((p) => p[0] && /^https?:\/\//i.test(p[0]));
+              if (parts.length > 0) {
+                parts.sort((a, b) => (parseInt(b[1] || "0", 10) || 0) - (parseInt(a[1] || "0", 10) || 0));
+                bestUrl = parts[0][0];
+              }
+            }
+            push(bestUrl, nameFromUrl(bestUrl) || "image.jpg", "pictures", false);
+            if (items.length >= 50) break;
+          }
+          return items;
+        }
+
+        if (scanMode === "videos") {
+          for (const v of document.querySelectorAll("video, audio")) {
+            const tag = v.tagName.toLowerCase();
+            const cat = tag === "audio" ? "music" : "videos";
+            const src = v.currentSrc || v.src || "";
+            if (src && !src.startsWith("blob:")) {
+              push(src, nameFromUrl(src) || (cat === "music" ? "audio.mp3" : "video.mp4"), cat, false);
+            }
+            for (const s of v.querySelectorAll("source[src]")) {
+              if (s.src && !s.src.startsWith("blob:")) {
+                push(s.src, nameFromUrl(s.src) || (cat === "music" ? "audio.mp3" : "video.mp4"), cat, false);
+              }
+            }
+          }
+          // Also collect public video/reel links on the page (e.g., Instagram, YouTube, TikTok)
+          const pageHost = location.hostname.toLowerCase();
+          for (const a of document.querySelectorAll("a[href]")) {
+            const href = a.href || "";
+            if (!/^https?:\/\//i.test(href)) continue;
+            try {
+              const u = new URL(href);
+              const p = u.pathname.toLowerCase();
+              const isVidLink =
+                (pageHost.includes("instagram.com") && (p.startsWith("/reel/") || p.startsWith("/reels/") || p.startsWith("/p/"))) ||
+                (pageHost.includes("youtube.com") && (p === "/watch" || p.startsWith("/shorts/"))) ||
+                (pageHost.includes("tiktok.com") && p.includes("/video/")) ||
+                (pageHost.includes("facebook.com") && (p.includes("/reel") || p.includes("/videos/"))) ||
+                /\.(mp4|mkv|webm|mov|m4v|mp3|m4a|wav|flac)(\?|$)/i.test(u.pathname);
+              if (isVidLink) {
+                const isDirectFile = /\.(mp4|mkv|webm|mov|m4v|mp3|m4a|wav|flac)(\?|$)/i.test(u.pathname);
+                const label = (a.getAttribute("aria-label") || a.textContent || "").trim().slice(0, 80);
+                push(
+                  u.toString(),
+                  isDirectFile ? nameFromUrl(u.toString()) : `${label || "video"}.mp4`,
+                  "videos",
+                  !isDirectFile
+                );
+              }
+            } catch {}
+            if (items.length >= 40) break;
+          }
+          return items;
+        }
+
+        if (scanMode === "links") {
+          const extRe = /\.(zip|rar|7z|tar|gz|xz|exe|msi|dmg|pkg|deb|rpm|appimage|pdf|doc|docx|xls|xlsx|ppt|pptx|csv|epub|mp4|mkv|webm|mov|avi|mp3|wav|flac|m4a|ogg|png|jpe?g|webp|gif|svg|iso|apk)(\?|$)/i;
+          for (const a of document.querySelectorAll("a[href]")) {
+            const href = a.href || "";
+            if (extRe.test(href)) {
+              push(href, nameFromUrl(href), "", false);
+            }
+            if (items.length >= 60) break;
+          }
+          return items;
+        }
+
+        return items;
+      },
+      args: [mode],
+    });
+    return Array.isArray(result) ? result : [];
+  } catch {
+    return [];
+  }
+}
+
+async function queueBatchItems(items, label) {
+  if (!items || items.length === 0) {
+    await savePrefs({
+      lastStatus: `No ${label} found on this page`,
+      lastError: "",
+    });
+    return;
+  }
+  let okCount = 0;
+  for (const item of items) {
+    if (!isSafeHttpUrl(item.url)) continue;
+    const isMedia = Boolean(item.isMedia) || isMediaPageLikeUrl(item.url);
+    const filename = sanitizeBatchFilename(
+      item.filename,
+      item.category === "pictures" ? "jpg" : item.category === "music" ? "mp3" : isMedia ? "mp4" : ""
+    );
+    const endpoint = isMedia ? "/api/media/download" : "/api/downloads";
+    const body = isMedia
+      ? {
+          url: item.url,
+          filename,
+          category: item.category || "videos",
+          smartSort: true,
+          formatId: "bestvideo+bestaudio/best",
+        }
+      : {
+          url: item.url,
+          filename,
+          category: item.category || "",
+          smartSort: true,
+        };
+    const res = await sendToLocalServer(endpoint, body, "POST");
+    if (res.ok) okCount += 1;
+    else if (okCount === 0 && res.error === "Local engine offline") {
+      await savePrefs({
+        lastStatus: "Zentra desktop app offline",
+        lastError: "Open Zentra app first to queue batch downloads.",
+      });
+      return;
+    }
+  }
+  await savePrefs({
+    lastStatus: `Queued ${okCount} ${label} in Zentra`,
+    lastError: "",
+  });
+}
+
+chrome.runtime.onInstalled.addListener(() => {
   chrome.storage.local.get(
     { ...DEFAULT_PREFS, autoCaptureV03Migrated: false },
     (existing) => {
@@ -225,12 +504,75 @@ chrome.runtime.onInstalled.addListener(() => {
         next.autoCapture = true;
         next.autoCaptureV03Migrated = true;
       }
-      chrome.storage.local.set(next);
+      chrome.storage.local.set(next, () => {
+        buildContextMenus(next.autoCapture !== false);
+      });
     }
   );
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId === CONTEXT_TOGGLE_CAPTURE_ID) {
+    const prefs = await getPrefs();
+    const nextVal = !(prefs.autoCapture !== false);
+    autoCaptureCached = nextVal;
+    await savePrefs({
+      autoCapture: nextVal,
+      lastStatus: nextVal ? "Auto-capture enabled" : "Auto-capture paused",
+      lastError: "",
+    });
+    updateToggleMenuTitle(nextVal);
+    return;
+  }
+
+  if (info.menuItemId === CONTEXT_ALL_IMAGES_ID && tab && tab.id) {
+    const items = await scanActiveTab(tab.id, "images");
+    await queueBatchItems(items, "images");
+    return;
+  }
+
+  if (info.menuItemId === CONTEXT_ALL_VIDEOS_ID && tab && tab.id) {
+    const items = await scanActiveTab(tab.id, "videos");
+    await queueBatchItems(items, "videos");
+    return;
+  }
+
+  if (info.menuItemId === CONTEXT_ALL_LINKS_ID && tab && tab.id) {
+    const items = await scanActiveTab(tab.id, "links");
+    await queueBatchItems(items, "links");
+    return;
+  }
+
+  if (info.menuItemId === CONTEXT_PAGE_VIDEO_ID) {
+    const targetUrl = (tab && tab.url) || info.pageUrl;
+    if (!targetUrl || !isSafeHttpUrl(targetUrl)) return;
+    const parsed = new URL(targetUrl);
+    const pageTitle = String((tab && tab.title) || "video")
+      .replace(/[<>:"/\\|?*]+/g, "_")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 140);
+    const result = await sendToNativeHost({
+      type: "CONFIRM_MEDIA_DOWNLOAD",
+      version: "0.3.0",
+      url: parsed.toString(),
+      host: parsed.host,
+      filename: `${pageTitle || "video"}.mp4`,
+      qualityLabel: "Best available (Auto max)",
+      formatId: "bestvideo+bestaudio/best",
+      ext: "mp4",
+      category: "videos",
+      estimatedBytes: null,
+      source: "context-menu-page-video",
+      requestedAt: new Date().toISOString(),
+    });
+    await savePrefs({
+      lastStatus: result.ok ? "Sent to Zentra" : "Zentra desktop bridge not connected",
+      lastError: result.ok ? "" : result.error,
+    });
+    return;
+  }
+
   if (info.menuItemId !== CONTEXT_MENU_ID) return;
   if (info.mediaType === "image" && info.srcUrl && isSafeHttpUrl(info.srcUrl)) {
     const parsed = new URL(info.srcUrl);
@@ -261,8 +603,8 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     url: parsed.toString(),
     host: parsed.host,
     filename: `${pageTitle || "video"}.${isAudio ? "mp3" : "mp4"}`,
-    qualityLabel: "Best Available",
-    formatId: "",
+    qualityLabel: "Best available (Auto max)",
+    formatId: isAudio ? "bestaudio/best" : "bestvideo+bestaudio/best",
     ext: isAudio ? "mp3" : "mp4",
     category: isAudio ? "music" : "videos",
     estimatedBytes: null,
@@ -276,23 +618,55 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 });
 
 // Full IDM-style automatic browser download interception.
-// Cancels browser built-in download ONLY when Zentra accepts the handoff.
+// Pauses synchronously on line 1 so tiny images (Pinterest, etc.) never finish
+// downloading inside Edge before Zentra accepts the handoff!
 const interceptedDownloadIds = new Set();
+let autoCaptureCached = true;
+
+chrome.storage.local.get({ autoCapture: true }, (items) => {
+  autoCaptureCached = items.autoCapture !== false;
+});
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.autoCapture) {
+    autoCaptureCached = changes.autoCapture.newValue !== false;
+    updateToggleMenuTitle(autoCaptureCached);
+  }
+});
 
 async function tryInterceptBrowserDownload(downloadItem) {
   if (!downloadItem || interceptedDownloadIds.has(downloadItem.id)) return;
-  const prefs = await getPrefs();
-  if (!prefs.autoCapture) {
-    await savePrefs({ lastError: "Auto-capture is turned OFF in extension popup." });
-    return;
-  }
-
   const url = downloadItem.finalUrl || downloadItem.url;
   if (!isSafeHttpUrl(url)) return;
   if (downloadItem.byExtensionId === chrome.runtime.id) return;
 
+  // Pause synchronously before any async await to beat Edge's fast image download!
+  const didPause = autoCaptureCached;
+  if (didPause) {
+    interceptedDownloadIds.add(downloadItem.id);
+    try {
+      chrome.downloads.pause(downloadItem.id, () => {
+        void chrome.runtime.lastError;
+      });
+    } catch {}
+  }
+
+  const prefs = await getPrefs();
+  autoCaptureCached = prefs.autoCapture !== false;
+  if (!autoCaptureCached) {
+    interceptedDownloadIds.delete(downloadItem.id);
+    if (didPause) {
+      try { chrome.downloads.resume(downloadItem.id, () => { void chrome.runtime.lastError; }); } catch {}
+    }
+    await savePrefs({ lastError: "Auto-capture is turned OFF in extension popup." });
+    return;
+  }
+
   const cfg = await getLiveCaptureConfig();
   if (!shouldInterceptDownload(downloadItem, cfg)) {
+    interceptedDownloadIds.delete(downloadItem.id);
+    if (didPause) {
+      try { chrome.downloads.resume(downloadItem.id, () => { void chrome.runtime.lastError; }); } catch {}
+    }
     await savePrefs({ lastStatus: "Skipped by file-type filter", lastError: "" });
     return;
   }
@@ -320,10 +694,16 @@ async function tryInterceptBrowserDownload(downloadItem) {
   if (result.ok) {
     await savePrefs({ lastStatus: `Intercepted: ${rawName || "download"}`, lastError: "" });
     chrome.downloads.cancel(downloadItem.id, () => {
-      chrome.downloads.erase({ id: downloadItem.id });
+      void chrome.runtime.lastError;
+      chrome.downloads.erase({ id: downloadItem.id }, () => {
+        void chrome.runtime.lastError;
+      });
     });
   } else {
     interceptedDownloadIds.delete(downloadItem.id);
+    if (didPause) {
+      try { chrome.downloads.resume(downloadItem.id, () => { void chrome.runtime.lastError; }); } catch {}
+    }
     await savePrefs({ lastStatus: "Zentra engine offline", lastError: result.error });
   }
 }
