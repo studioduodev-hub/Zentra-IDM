@@ -420,6 +420,23 @@ export async function apiOpenFolder(mode: BackendMode, path: string): Promise<vo
   }
 }
 
+export async function apiGetAutostart(mode: BackendMode): Promise<boolean | null> {
+  if (mode === "tauri") {
+    try {
+      return await invoke<boolean>("get_autostart");
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export async function apiSetAutostart(mode: BackendMode, enabled: boolean): Promise<void> {
+  if (mode === "tauri") {
+    await invoke("set_autostart", { enabled });
+  }
+}
+
 export async function subscribeEvents(
   mode: BackendMode,
   handlers: {

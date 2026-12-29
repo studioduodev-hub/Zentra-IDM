@@ -25,7 +25,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   notificationPosition: "bottom-right",
   notificationDurationSec: 4,
   autoOpenFolderOnComplete: false,
-  startWithSystem: false,
+  startWithSystem: true,
   clipboardMonitoring: false,
   browserIntegrationEnabled: true,
   interceptAllFileTypes: true,

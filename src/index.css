@@ -2,50 +2,50 @@
 @tailwind components;
 @tailwind utilities;
 
-/* Single cohesive Light Mode palette:
-   #DFE4E7 outer canvas → #F7F8F9 floating panels → #FFFFFF elevated cards */
+/* Concept 04 — Paper Studio minimalist Light Mode palette:
+   #EAE7E0 warm stone canvas → #F6F4EF floating panels → #FFFFFF elevated cards */
 :root {
   color-scheme: light;
-  --zf-canvas-rgb: 223 228 231;
-  --zf-sidebar-rgb: 247 248 249;
-  --zf-base-rgb: 247 248 249;
+  --zf-canvas-rgb: 234 231 224;
+  --zf-sidebar-rgb: 246 244 239;
+  --zf-base-rgb: 246 244 239;
   --zf-card-rgb: 255 255 255;
-  --zf-raised-rgb: 234 238 240;
-  --zf-ink-rgb: 17 24 20;
-  --zf-ink-2-rgb: 66 77 71;
-  --zf-ink-3-rgb: 98 110 103;
-  --zf-accent-rgb: 5 150 105;
-  --zf-accent-hover-rgb: 4 120 87;
-  --zf-accent-ink-rgb: 4 120 87;
+  --zf-raised-rgb: 236 232 223;
+  --zf-ink-rgb: 20 20 19;
+  --zf-ink-2-rgb: 71 69 62;
+  --zf-ink-3-rgb: 117 113 104;
+  --zf-accent-rgb: 4 120 87;
+  --zf-accent-hover-rgb: 6 95 70;
+  --zf-accent-ink-rgb: 6 95 70;
   --zf-accent-fg-rgb: 255 255 255;
-  --zf-warn-rgb: 180 83 9;
+  --zf-warn-rgb: 217 119 6;
   --zf-danger-rgb: 220 38 38;
 
-  --zf-line: rgba(17, 24, 20, 0.10);
-  --zf-line-strong: rgba(17, 24, 20, 0.17);
-  --zf-accent-muted: rgba(5, 150, 105, 0.10);
-  --zf-accent-line: rgba(5, 150, 105, 0.34);
-  --zf-warn-muted: rgba(180, 83, 9, 0.10);
+  --zf-line: rgba(20, 20, 19, 0.11);
+  --zf-line-strong: rgba(20, 20, 19, 0.18);
+  --zf-accent-muted: rgba(4, 120, 87, 0.11);
+  --zf-accent-line: rgba(4, 120, 87, 0.32);
+  --zf-warn-muted: rgba(217, 119, 6, 0.12);
   --zf-danger-muted: rgba(220, 38, 38, 0.09);
 
-  --zf-scrollbar-track: #edf0f2;
-  --zf-scrollbar-thumb: #c5cdd2;
-  --zf-scrollbar-thumb-hover: #a6b1b8;
-  --zf-shadow-panel: 0 2px 2px rgba(15, 23, 18, 0.04), 0 8px 24px rgba(15, 23, 18, 0.07);
-  --zf-shadow-bar: 0 1px 2px rgba(15, 23, 18, 0.04), 0 4px 12px rgba(15, 23, 18, 0.05);
-  --zf-shadow-menu: 0 1px 2px rgba(15, 23, 18, 0.08), 0 6px 20px rgba(15, 23, 18, 0.12);
-  --zf-shadow-modal: 0 2px 4px rgba(15, 23, 18, 0.08), 0 12px 36px rgba(15, 23, 18, 0.16);
+  --zf-scrollbar-track: #efece6;
+  --zf-scrollbar-thumb: #cac4b8;
+  --zf-scrollbar-thumb-hover: #aba496;
+  --zf-shadow-panel: 0 2px 3px rgba(20, 20, 19, 0.04), 0 8px 24px rgba(20, 20, 19, 0.06);
+  --zf-shadow-bar: 0 1px 2px rgba(20, 20, 19, 0.04), 0 4px 12px rgba(20, 20, 19, 0.05);
+  --zf-shadow-menu: 0 2px 4px rgba(20, 20, 19, 0.07), 0 10px 26px rgba(20, 20, 19, 0.12);
+  --zf-shadow-modal: 0 4px 10px rgba(20, 20, 19, 0.08), 0 20px 52px rgba(20, 20, 19, 0.18);
   --zf-ease-standard: cubic-bezier(0.24, 1, 0.4, 1);
   --zf-duration-fast: 175ms;
   --zf-duration-medium: 320ms;
-  --zf-active-inset: inset 0 1px 0 rgba(255, 255, 255, 0.9);
-  --zf-backdrop: rgba(15, 23, 18, 0.28);
+  --zf-active-inset: inset 0 1px 0 rgba(255, 255, 255, 0.88);
+  --zf-backdrop: rgba(20, 20, 19, 0.22);
   --zf-check-bg: #ffffff;
-  --zf-check-border: rgba(17, 24, 20, 0.28);
-  --zf-graph-bg: #f1f4f5;
-  --zf-graph-grid: rgba(17, 24, 20, 0.09);
-  --zf-logo-bg: #ffffff;
-  --zf-logo-border: rgba(5, 150, 105, 0.28);
+  --zf-check-border: rgba(20, 20, 19, 0.28);
+  --zf-graph-bg: #efece6;
+  --zf-graph-grid: rgba(20, 20, 19, 0.09);
+  --zf-logo-bg: #141413;
+  --zf-logo-border: rgba(4, 120, 87, 0.28);
 }
 
 @layer base {
@@ -182,6 +182,41 @@
 .anim-dropdown-left {
   transform-origin: top left;
   animation: zf-dropdown-in var(--zf-duration-fast) var(--zf-ease-standard) both;
+}
+
+@keyframes zf-popup-top-in {
+  from {
+    opacity: 0;
+    transform: translateY(-22px) scale(0.965);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes zf-merge-settle {
+  0% {
+    transform: scaleY(0.88);
+    opacity: 0.72;
+  }
+  55% {
+    transform: scaleY(1.04);
+    opacity: 1;
+  }
+  100% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.anim-popup-top {
+  transform-origin: top center;
+  animation: zf-popup-top-in var(--zf-duration-medium) var(--zf-ease-standard) both;
+}
+
+.anim-merge-bar {
+  animation: zf-merge-settle 380ms var(--zf-ease-standard) both;
 }
 
 .anim-modal {

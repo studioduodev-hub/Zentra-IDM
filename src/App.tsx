@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   apiClearStats,
+  apiGetAutostart,
   apiGetCpuUsage,
   apiGetDiskSpace,
   apiGetStats,
@@ -16,6 +17,7 @@ import {
   apiRemoveDownload,
   apiResumeDownload,
   apiSaveSettings,
+  apiSetAutostart,
   apiSetTrayStatus,
   apiStartDownload,
   apiStartMediaDownload,
@@ -75,6 +77,7 @@ import {
   type ConfirmStartOptions,
 } from "./components/ConfirmPopupModal";
 import { DownloadCompleteModal } from "./components/DownloadCompleteModal";
+import { SegmentedProgressBar } from "./components/SegmentedProgressBar";
 import { FileContextMenu } from "./components/FileContextMenu";
 import { NotificationCenter } from "./components/NotificationCenter";
 import { QueueView } from "./components/QueueView";
@@ -181,7 +184,7 @@ export default function App() {
   const [confirmRequest, setConfirmRequest] = useState<BridgeDownloadRequest | null>(null);
   const [confirmAction, setConfirmAction] = useState<ConfirmActionState | null>(null);
   const [blockedNoticeItem, setBlockedNoticeItem] = useState<DownloadItem | null>(null);
-  const [completedModalItem, setCompletedModalItem] = useState<DownloadItem | null>(null);
+  const [completedBatch, setCompletedBatch] = useState<DownloadItem[]>([]);
   const [modalInitialUrl, setModalInitialUrl] = useState("");
   const [sortKey, setSortKey] = useState<SortKey>("updatedAt");
   const [sortAsc, setSortAsc] = useState(false);
@@ -315,12 +318,18 @@ export default function App() {
 
       const savedJson = await apiLoadSettings(detected.mode).catch(() => null);
       if (!disposed) {
+        let wantsStartup = DEFAULT_SETTINGS.startWithSystem;
         if (savedJson) {
           try {
             const parsed = JSON.parse(savedJson) as Partial<AppSettings>;
+            wantsStartup =
+              typeof parsed.startWithSystem === "boolean"
+                ? parsed.startWithSystem
+                : DEFAULT_SETTINGS.startWithSystem;
             setSettings((prev) => ({
               ...prev,
               ...parsed,
+              startWithSystem: wantsStartup,
               defaultFolder: parsed.defaultFolder || info.defaultDownloadDir || prev.defaultFolder,
             }));
           } catch {
@@ -328,6 +337,13 @@ export default function App() {
           }
         } else if (info.defaultDownloadDir) {
           setSettings((prev) => ({ ...prev, defaultFolder: info.defaultDownloadDir }));
+        }
+        // Keep real OS login autostart synced with the user's setting
+        if (detected.mode === "tauri") {
+          const osEnabled = await apiGetAutostart(detected.mode);
+          if (osEnabled !== null && osEnabled !== wantsStartup) {
+            void apiSetAutostart(detected.mode, wantsStartup).catch(() => {});
+          }
         }
         settingsLoadedRef.current = true;
       }
@@ -361,16 +377,31 @@ export default function App() {
             if (existing && existing.status !== rec.status) {
               if (rec.status === "completed") {
                 if (settingsRef.current.enableNotifications && settingsRef.current.notifyOnComplete) {
-                  // Show native Windows toast outside app when minimized or unfocused
+                  // Show native OS toast + gently bring Zentra forward when hidden/minimized in tray
                   if (document.hidden || !document.hasFocus()) {
                     showOsNotification(
                       formatCompleteHeading(rec.category),
                       rec.safeFilename,
                       `zentra-done-${rec.id}`,
-                      () => setCompletedModalItem(rec)
+                      () =>
+                        setCompletedBatch((cur) => [
+                          rec,
+                          ...cur.filter((i) => i.id !== rec.id),
+                        ])
                     );
+                    if (detected.mode === "tauri") {
+                      const win = getCurrentWindow();
+                      void win
+                        .unminimize()
+                        .then(() => win.show())
+                        .then(() => win.setFocus())
+                        .catch(() => {});
+                    }
                   }
-                  setCompletedModalItem(rec);
+                  setCompletedBatch((cur) => [
+                    rec,
+                    ...cur.filter((i) => i.id !== rec.id),
+                  ]);
                 }
                 if (settingsRef.current.autoOpenFolderOnComplete) {
                   apiOpenFolder(detected.mode, rec.destination).catch(() => {});
@@ -415,6 +446,11 @@ export default function App() {
   }, []);
 
   const handleUpdateSettings = (patch: Partial<AppSettings>) => {
+    if (typeof patch.startWithSystem === "boolean" && backendMode === "tauri") {
+      void apiSetAutostart(backendMode, patch.startWithSystem).catch((err) =>
+        notify("failed", "Could not update startup setting", String(err))
+      );
+    }
     setSettings((prev) => {
       const next = { ...prev, ...patch };
       if (backendMode !== "none" && settingsLoadedRef.current) {
@@ -561,6 +597,11 @@ export default function App() {
       return sortAsc ? cmp : -cmp;
     });
   }, [downloads, sidebarFilter, searchQuery, sortKey, sortAsc]);
+
+  const activeDownloads = useMemo(
+    () => downloads.filter((d) => d.status === "downloading"),
+    [downloads]
+  );
 
   const allVisibleSelected =
     filteredDownloads.length > 0 &&
@@ -1808,7 +1849,7 @@ export default function App() {
                           }}
                           className={`anim-row ${rowHeightClass} cursor-pointer transition-[background-color,box-shadow] duration-200 ${
                             isActiveRow
-                              ? "bg-raised shadow-[inset_2px_0_0_#10B981]"
+                              ? "bg-raised shadow-[inset_2px_0_0_#047857]"
                               : isSelected
                                 ? "bg-card"
                                 : "hover:bg-card"
@@ -1847,13 +1888,21 @@ export default function App() {
 
                           <td className="px-4">
                             {item.status === "completed" ? (
-                              <span className="inline-flex items-center gap-1.5 text-xs text-ink-2">
-                                <CheckCircle2
-                                  className="h-3.5 w-3.5 text-accent"
-                                  strokeWidth={1.5}
-                                />
-                                Complete
-                              </span>
+                              <div className="space-y-1.5">
+                                <div className="flex items-center justify-between text-xs">
+                                  <span className="inline-flex items-center gap-1.5 font-medium text-accent-ink">
+                                    <CheckCircle2
+                                      className="h-3.5 w-3.5 text-accent"
+                                      strokeWidth={1.7}
+                                    />
+                                    Complete
+                                  </span>
+                                  <span className="font-mono text-[10.5px] tabular-nums text-ink-3">
+                                    Merged
+                                  </span>
+                                </div>
+                                <SegmentedProgressBar progress={100} status="completed" />
+                              </div>
                             ) : item.status === "paused" ? (
                               <div className="space-y-1.5">
                                 <div className="flex items-center justify-between text-xs">
@@ -1865,12 +1914,11 @@ export default function App() {
                                     {progress}%
                                   </span>
                                 </div>
-                                <div className="h-1 w-full overflow-hidden rounded-full bg-raised">
-                                  <div
-                                    className="h-full rounded-full bg-semantic-warn transition-[width] duration-300"
-                                    style={{ width: `${progress}%` }}
-                                  />
-                                </div>
+                                <SegmentedProgressBar
+                                  progress={progress}
+                                  status="paused"
+                                  segments={item.segments}
+                                />
                               </div>
                             ) : item.status === "failed" ? (
                               isPermissionBlockedError(item.errorCode, item.errorMessage) ? (
@@ -1931,7 +1979,7 @@ export default function App() {
                             ) : (
                               <div className="space-y-1.5">
                                 <div className="flex items-center justify-between font-mono text-xs tabular-nums">
-                                  <span className="text-accent-ink">
+                                  <span className="font-medium text-semantic-warn">
                                     {item.totalBytes
                                       ? `${progress}%`
                                       : formatBytes(item.downloadedBytes)}
@@ -1940,16 +1988,17 @@ export default function App() {
                                     {formatSpeed(item.speedBytesPerSec)}
                                   </span>
                                 </div>
-                                <div className="h-1 w-full overflow-hidden rounded-full bg-raised">
-                                  {item.totalBytes ? (
-                                    <div
-                                      className="h-full rounded-full bg-accent transition-[width] duration-300"
-                                      style={{ width: `${progress}%` }}
-                                    />
-                                  ) : (
-                                    <div className="anim-connecting h-full rounded-full bg-accent" />
-                                  )}
-                                </div>
+                                {item.totalBytes ? (
+                                  <SegmentedProgressBar
+                                    progress={progress}
+                                    status="downloading"
+                                    segments={item.segments}
+                                  />
+                                ) : (
+                                  <div className="h-2.5 w-full overflow-hidden rounded-[3px] bg-raised">
+                                    <div className="anim-connecting h-full rounded-[2px] bg-semantic-warn" />
+                                  </div>
+                                )}
                               </div>
                             )}
                           </td>
@@ -2072,11 +2121,12 @@ export default function App() {
       />
 
       <DownloadCompleteModal
-        item={completedModalItem}
+        completedItems={completedBatch}
+        activeItems={activeDownloads}
         smartSort={settings.autoCategorizeSubfolders}
         onOpen={(item) => void handleOpenFile(item)}
         onShowInFolder={(item) => void handleOpenFolder(item.destination)}
-        onClose={() => setCompletedModalItem(null)}
+        onClose={() => setCompletedBatch([])}
       />
 
       <ConfirmPopupModal

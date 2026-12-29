@@ -561,6 +561,128 @@ async fn update_engine_config(
 }
 
 #[tauri::command]
+fn get_autostart() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        return std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "Zentra",
+            ])
+            .creation_flags(0x08000000)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = dirs::home_dir() {
+            return home
+                .join("Library/LaunchAgents/app.zentra.desktop.plist")
+                .exists();
+        }
+        return false;
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(cfg) = dirs::config_dir() {
+            return cfg.join("autostart/zentra.desktop").exists();
+        }
+        return false;
+    }
+}
+
+#[tauri::command]
+fn set_autostart(enabled: bool) -> Result<(), String> {
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Could not resolve executable path: {e}"))?;
+    let exe_str = exe.to_string_lossy().to_string();
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let out = if enabled {
+            let quoted = format!("\"{exe_str}\"");
+            std::process::Command::new("reg")
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "Zentra",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &quoted,
+                    "/f",
+                ])
+                .creation_flags(0x08000000)
+                .output()
+                .map_err(|e| format!("Could not update Windows startup entry: {e}"))?
+        } else {
+            std::process::Command::new("reg")
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "Zentra",
+                    "/f",
+                ])
+                .creation_flags(0x08000000)
+                .output()
+                .map_err(|e| format!("Could not remove Windows startup entry: {e}"))?
+        };
+        if enabled && !out.status.success() {
+            return Err("Windows rejected the startup registration.".to_string());
+        }
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let home = dirs::home_dir().ok_or_else(|| "Home directory not found.".to_string())?;
+        let agents_dir = home.join("Library/LaunchAgents");
+        let plist_path = agents_dir.join("app.zentra.desktop.plist");
+        if enabled {
+            std::fs::create_dir_all(&agents_dir)
+                .map_err(|e| format!("Could not create LaunchAgents dir: {e}"))?;
+            let plist = format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict><key>Label</key><string>app.zentra.desktop</string><key>ProgramArguments</key><array><string>{}</string></array><key>RunAtLoad</key><true/></dict></plist>\n",
+                exe_str.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+            );
+            std::fs::write(&plist_path, plist)
+                .map_err(|e| format!("Could not write LaunchAgent plist: {e}"))?;
+        } else if plist_path.exists() {
+            let _ = std::fs::remove_file(&plist_path);
+        }
+        return Ok(());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let cfg = dirs::config_dir().ok_or_else(|| "Config directory not found.".to_string())?;
+        let dir = cfg.join("autostart");
+        let desktop_path = dir.join("zentra.desktop");
+        if enabled {
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("Could not create autostart dir: {e}"))?;
+            let content = format!(
+                "[Desktop Entry]\nType=Application\nName=Zentra\nExec=\"{exe_str}\"\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
+            );
+            std::fs::write(&desktop_path, content)
+                .map_err(|e| format!("Could not write autostart entry: {e}"))?;
+        } else if desktop_path.exists() {
+            let _ = std::fs::remove_file(&desktop_path);
+        }
+        return Ok(());
+    }
+}
+
+#[tauri::command]
 fn open_download_folder(path: String) -> Result<(), String> {
     let p = PathBuf::from(&path);
     let target_dir = if p.is_dir() {
@@ -725,6 +847,8 @@ pub fn run() {
             fetch_media_formats,
             start_media_download,
             open_download_folder,
+            get_autostart,
+            set_autostart,
             set_tray_status,
         ])
         .run(tauri::generate_context!())

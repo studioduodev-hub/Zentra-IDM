@@ -419,8 +419,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   <div className="mb-2.5 text-xs font-medium text-ink-2">Application</div>
                   <div className="divide-y divide-line rounded-xl border border-line bg-card">
                     <SwitchRow
-                      title="Start with system (desktop app only)"
-                      description="Applies to the compiled Windows/macOS desktop app installer."
+                      title="Launch Zentra on startup"
+                      description="Opens Zentra automatically in the background tray when you sign in. Disable anytime."
                       checked={settings.startWithSystem}
                       onChange={(v) => applyUpdate({ startWithSystem: v })}
                     />
