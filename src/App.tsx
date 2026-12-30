@@ -1,8 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  apiCheckForUpdates,
   apiCheckMissingFiles,
   apiClearStats,
+  apiOpenExternalUrl,
+  apiRefreshDownloadUrl,
+  apiScanWithDefender,
+  apiVerifyChecksum,
   apiEmptyTrash,
   apiGetAutostart,
   apiGetCpuUsage,
@@ -179,6 +184,21 @@ export default function App() {
   const [missingFileIds, setMissingFileIds] = useState<Set<string>>(new Set());
   const [detailsModalItemId, setDetailsModalItemId] = useState<string | null>(null);
   const [propertiesItemId, setPropertiesItemId] = useState<string | null>(null);
+  const [checksumState, setChecksumState] = useState<{
+    id: string;
+    loading: boolean;
+    hash?: string;
+    expected: string;
+    error?: string;
+  } | null>(null);
+  const [defenderState, setDefenderState] = useState<{
+    id: string;
+    loading: boolean;
+    clean?: boolean;
+    message?: string;
+  } | null>(null);
+  const [refreshUrlInput, setRefreshUrlInput] = useState("");
+  const [refreshUrlOpen, setRefreshUrlOpen] = useState(false);
   const [contextMenu, setContextMenu] = useState<{
     item: DownloadItem;
     x: number;
@@ -1152,6 +1172,75 @@ export default function App() {
     }
   };
 
+  const handleExportQueue = () => {
+    const payload = {
+      app: "zentra-idm",
+      version: "0.3.0-beta",
+      exportedAt: new Date().toISOString(),
+      items: downloads
+        .filter((d) => !d.deletedAt)
+        .map((d) => ({
+          url: d.url,
+          filename: d.safeFilename,
+          category: d.category,
+          status: d.status,
+        })),
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: "application/json",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `zentra-queue-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(`Exported ${payload.items.length} links to JSON`);
+  };
+
+  const handleImportQueue = async (file: File) => {
+    if (backendMode === "none") {
+      showToast("Open the Zentra app to import queues.");
+      return;
+    }
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as {
+        items?: Array<{ url?: string; filename?: string; category?: DownloadCategory }>;
+      };
+      const rows = Array.isArray(parsed.items) ? parsed.items : [];
+      if (rows.length === 0) {
+        showToast("No download links found in backup file.");
+        return;
+      }
+      const existing = new Set(downloads.map((d) => d.url));
+      let added = 0;
+      for (const row of rows.slice(0, 100)) {
+        const u = (row.url || "").trim();
+        if (!/^https?:\/\//i.test(u) || existing.has(u)) continue;
+        existing.add(u);
+        await apiStartDownload(backendMode, {
+          url: u,
+          filename: (row.filename || "download").trim(),
+          folder: settings.defaultFolder,
+          category: row.category || "others",
+          startPaused: true,
+          smartSort: settings.autoCategorizeSubfolders,
+          totalBytes: null,
+          acceptsRanges: false,
+        }).catch(() => null);
+        added += 1;
+      }
+      showToast(
+        added > 0
+          ? `Imported ${added} link(s) as paused`
+          : "All links from backup are already in Zentra"
+      );
+    } catch {
+      showToast("Invalid queue backup JSON file.");
+    }
+  };
+
   const handleRedownload = async (id: string) => {
     if (backendMode === "none") {
       showToast("Open the Zentra app to download again.");
@@ -1513,13 +1602,18 @@ export default function App() {
             <BrandLogo size={24} />
             {expanded && (
               <div className="min-w-0 leading-tight">
-                <div className="truncate text-[14px] font-medium tracking-[-0.01em] text-ink">
-                  Zentra
+                <div className="flex items-center gap-1.5">
+                  <span className="truncate text-[14px] font-medium tracking-[-0.01em] text-ink">
+                    Zentra
+                  </span>
+                  <span className="shrink-0 rounded-full border border-accent-line bg-accent-muted px-1.5 py-0.5 font-mono text-[9px] font-semibold text-accent-ink">
+                    BETA
+                  </span>
                 </div>
                 <div className="truncate font-mono text-[9.5px] text-ink-3">
                   {isDesktop
                     ? backendMode === "tauri"
-                      ? "Desktop live"
+                      ? "v0.3 Free · Live"
                       : "Local engine"
                     : "Engine offline"}
                 </div>
@@ -2664,6 +2758,103 @@ export default function App() {
                   </p>
                 </div>
 
+                {/* Security & Integrity (SHA-256 + Windows Defender) */}
+                {propItem.status === "completed" && !missingFileIds.has(propItem.id) && backendMode === "tauri" && (
+                  <div className="space-y-2 rounded-xl border border-line bg-base p-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={checksumState?.id === propItem.id && checksumState.loading}
+                        onClick={async () => {
+                          const prevExp =
+                            checksumState?.id === propItem.id ? checksumState.expected : "";
+                          setChecksumState({ id: propItem.id, loading: true, expected: prevExp });
+                          const res = await apiVerifyChecksum(backendMode, propItem.destination);
+                          setChecksumState({
+                            id: propItem.id,
+                            loading: false,
+                            hash: res.sha256 || undefined,
+                            expected: prevExp,
+                            error: res.error || undefined,
+                          });
+                        }}
+                        className="h-7 rounded-lg border border-line-strong bg-card px-2.5 text-[11px] font-medium text-ink hover:bg-raised disabled:opacity-50"
+                      >
+                        {checksumState?.id === propItem.id && checksumState.loading
+                          ? "Hashing…"
+                          : "Verify SHA-256"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={defenderState?.id === propItem.id && defenderState.loading}
+                        onClick={async () => {
+                          setDefenderState({ id: propItem.id, loading: true });
+                          const res = await apiScanWithDefender(backendMode, propItem.destination);
+                          setDefenderState({
+                            id: propItem.id,
+                            loading: false,
+                            clean: res.clean,
+                            message: res.message,
+                          });
+                        }}
+                        className="h-7 rounded-lg border border-line-strong bg-card px-2.5 text-[11px] font-medium text-ink hover:bg-raised disabled:opacity-50"
+                      >
+                        {defenderState?.id === propItem.id && defenderState.loading
+                          ? "Scanning…"
+                          : "Defender scan"}
+                      </button>
+                    </div>
+
+                    {checksumState?.id === propItem.id && (checksumState.hash || checksumState.error) && (
+                      <div className="space-y-1.5 pt-1">
+                        {checksumState.error ? (
+                          <div className="text-[11px] text-semantic-danger">{checksumState.error}</div>
+                        ) : (
+                          <>
+                            <div className="break-all rounded border border-line bg-card px-2 py-1 font-mono text-[10px] text-ink-2">
+                              {checksumState.hash}
+                            </div>
+                            <input
+                              type="text"
+                              value={checksumState.expected}
+                              onChange={(e) =>
+                                setChecksumState((prev) =>
+                                  prev ? { ...prev, expected: e.target.value } : prev
+                                )
+                              }
+                              placeholder="Paste expected SHA-256 to compare…"
+                              className="h-7 w-full rounded border border-line-strong bg-card px-2 font-mono text-[10.5px] text-ink focus:border-accent focus:outline-none"
+                            />
+                            {checksumState.expected.trim().length > 0 && (
+                              <div
+                                className={`text-[11px] font-medium ${
+                                  checksumState.expected.trim().toLowerCase() === checksumState.hash
+                                    ? "text-accent-ink"
+                                    : "text-semantic-danger"
+                                }`}
+                              >
+                                {checksumState.expected.trim().toLowerCase() === checksumState.hash
+                                  ? "SHA-256 match — file verified!"
+                                  : "SHA-256 mismatch — file may be altered or corrupt."}
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    {defenderState?.id === propItem.id && defenderState.message && (
+                      <div
+                        className={`text-[11px] font-medium ${
+                          defenderState.clean ? "text-accent-ink" : "text-semantic-warn"
+                        }`}
+                      >
+                        {defenderState.message}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line pt-3">
                   <button
                     type="button"
@@ -2802,7 +2993,21 @@ export default function App() {
                 </div>
 
                 <div>
-                  <div className="mb-1 text-[11px] text-ink-3">Source URL</div>
+                  <div className="mb-1 flex items-center justify-between text-[11px] text-ink-3">
+                    <span>Source URL</span>
+                    {backendMode === "tauri" && detItem.status !== "completed" && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRefreshUrlOpen((v) => !v);
+                          setRefreshUrlInput(detItem.url);
+                        }}
+                        className="font-medium text-accent-ink hover:underline"
+                      >
+                        {refreshUrlOpen ? "Cancel" : "Refresh expired link"}
+                      </button>
+                    )}
+                  </div>
                   <div className="flex items-center gap-2 rounded-lg border border-line bg-base px-3 py-2">
                     <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-2">
                       {detItem.url}
@@ -2815,6 +3020,48 @@ export default function App() {
                       Copy
                     </button>
                   </div>
+                  {refreshUrlOpen && (
+                    <div className="mt-2 flex items-center gap-2">
+                      <input
+                        type="url"
+                        value={refreshUrlInput}
+                        onChange={(e) => setRefreshUrlInput(e.target.value)}
+                        placeholder="Paste fresh download link…"
+                        className="h-8 min-w-0 flex-1 rounded-lg border border-line-strong bg-base px-2.5 font-mono text-[11px] text-ink focus:border-accent focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await apiRefreshDownloadUrl(
+                              backendMode,
+                              detItem.id,
+                              refreshUrlInput.trim()
+                            );
+                            setDownloads((prev) =>
+                              prev.map((d) =>
+                                d.id === detItem.id
+                                  ? {
+                                      ...d,
+                                      url: refreshUrlInput.trim(),
+                                      errorCode: undefined,
+                                      errorMessage: undefined,
+                                    }
+                                  : d
+                              )
+                            );
+                            setRefreshUrlOpen(false);
+                            showToast("Link refreshed — click Resume to continue!");
+                          } catch (err) {
+                            showToast(`Invalid link: ${String(err)}`);
+                          }
+                        }}
+                        className="h-8 shrink-0 rounded-lg bg-accent px-3 text-[11px] font-medium text-accent-fg hover:bg-accent-hover"
+                      >
+                        Save link
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 {detItem.errorMessage && (
@@ -2917,6 +3164,10 @@ export default function App() {
         onUpdate={handleUpdateSettings}
         onResetDefaults={handleResetSettings}
         onExportDiagnostics={handleExportDiagnostics}
+        onExportQueue={handleExportQueue}
+        onImportQueue={(file) => void handleImportQueue(file)}
+        onCheckUpdates={() => apiCheckForUpdates(backendMode)}
+        onOpenExternalUrl={(url) => void apiOpenExternalUrl(backendMode, url)}
         onClearCompleted={handleClearCompleted}
         onTestNotification={(kind) =>
           notify(

@@ -116,6 +116,8 @@ export interface AppSettings {
   notificationDurationSec: number;
   autoOpenFolderOnComplete: boolean;
   startWithSystem: boolean;
+  showSplashOnStartup: boolean;
+  autoDefenderScan: boolean;
   clipboardMonitoring: boolean;
   browserIntegrationEnabled: boolean;
   interceptAllFileTypes: boolean;

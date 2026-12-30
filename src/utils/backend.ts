@@ -423,6 +423,85 @@ export async function apiCheckMissingFiles(mode: BackendMode): Promise<string[]>
   return [];
 }
 
+export interface UpdateCheckResult {
+  currentVersion: string;
+  latestVersion?: string | null;
+  updateAvailable: boolean;
+  releaseUrl: string;
+  notes?: string | null;
+  error?: string | null;
+}
+
+export interface ChecksumResult {
+  ok: boolean;
+  sha256?: string | null;
+  error?: string | null;
+}
+
+export interface DefenderScanResult {
+  available: boolean;
+  clean: boolean;
+  message: string;
+}
+
+export async function apiOpenExternalUrl(mode: BackendMode, url: string): Promise<void> {
+  if (mode === "tauri") {
+    await invoke("open_external_url", { url });
+  } else if (typeof window !== "undefined") {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+}
+
+export async function apiCheckForUpdates(mode: BackendMode): Promise<UpdateCheckResult> {
+  if (mode === "tauri") {
+    return invoke<UpdateCheckResult>("check_for_updates");
+  }
+  return {
+    currentVersion: "0.3.0",
+    latestVersion: null,
+    updateAvailable: false,
+    releaseUrl: "https://github.com/studioduodev-hub/Zentra-IDM/releases",
+    notes: null,
+    error: "Open the desktop app to check for updates.",
+  };
+}
+
+export async function apiRefreshDownloadUrl(
+  mode: BackendMode,
+  id: string,
+  newUrl: string
+): Promise<void> {
+  if (mode === "tauri") {
+    await invoke("refresh_download_url", { id, newUrl });
+    return;
+  }
+  throw new Error("Refresh expired link is available in the desktop app.");
+}
+
+export async function apiVerifyChecksum(
+  mode: BackendMode,
+  path: string
+): Promise<ChecksumResult> {
+  if (mode === "tauri") {
+    return invoke<ChecksumResult>("verify_file_checksum", { path });
+  }
+  return { ok: false, sha256: null, error: "Available in desktop app." };
+}
+
+export async function apiScanWithDefender(
+  mode: BackendMode,
+  path: string
+): Promise<DefenderScanResult> {
+  if (mode === "tauri") {
+    return invoke<DefenderScanResult>("scan_with_defender", { path });
+  }
+  return {
+    available: false,
+    clean: false,
+    message: "Available in the Windows desktop app.",
+  };
+}
+
 export async function apiPatchDownload(
   mode: BackendMode,
   id: string,

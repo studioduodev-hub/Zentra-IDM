@@ -5,21 +5,27 @@ import {
   Bell,
   Check,
   Download,
+  ExternalLink,
   FolderOpen,
   Globe,
   Info,
   Keyboard,
   Layers,
   LayoutGrid,
+  Loader2,
   Palette,
+  RefreshCw,
   RotateCcw,
   Search,
   Settings,
+  ShieldCheck,
   Sliders,
   Terminal,
+  Upload,
   X,
   type LucideIcon,
 } from "lucide-react";
+import type { UpdateCheckResult } from "../utils/backend";
 import { BrandLogo } from "./BrandLogo";
 import { CustomSelect } from "./Dropdown";
 import { McpCliPanel } from "./McpCliPanel";
@@ -61,6 +67,10 @@ interface SettingsViewProps {
   onUpdate: (patch: Partial<AppSettings>) => void;
   onResetDefaults: () => void;
   onExportDiagnostics: () => void;
+  onExportQueue?: () => void;
+  onImportQueue?: (file: File) => void;
+  onCheckUpdates?: () => Promise<UpdateCheckResult>;
+  onOpenExternalUrl?: (url: string) => void;
   onClearCompleted: () => void;
   onTestNotification: (kind: NotificationKind) => void;
   completedCount: number;
@@ -208,11 +218,17 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUpdate,
   onResetDefaults,
   onExportDiagnostics,
+  onExportQueue,
+  onImportQueue,
+  onCheckUpdates,
+  onOpenExternalUrl,
   onClearCompleted,
   onTestNotification,
   completedCount,
 }) => {
   const [section, setSection] = useState<SettingsSectionId>(initialSection);
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(null);
   const [query, setQuery] = useState("");
   const [savedFlash, setSavedFlash] = useState(false);
 
@@ -425,6 +441,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       onChange={(v) => applyUpdate({ startWithSystem: v })}
                     />
                     <SwitchRow
+                      title="Show splash screen on startup"
+                      description="Shows the frameless Zentra IDM boot card on manual launch (always skipped when starting silently in tray)."
+                      checked={settings.showSplashOnStartup}
+                      onChange={(v) => applyUpdate({ showSplashOnStartup: v })}
+                    />
+                    <SwitchRow
                       title="Confirm before deleting history"
                       description="Ask for confirmation before removing entries from the download list."
                       checked={settings.confirmBeforeDelete}
@@ -538,7 +560,55 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     checked={settings.cleanTempOnCancel}
                     onChange={(v) => applyUpdate({ cleanTempOnCancel: v })}
                   />
+                  <SwitchRow
+                    title="Scan with Windows Defender"
+                    description="Automatically scan newly completed files with Windows Defender (Windows only)."
+                    checked={settings.autoDefenderScan}
+                    onChange={(v) => applyUpdate({ autoDefenderScan: v })}
+                  />
                 </div>
+
+                {(onExportQueue || onImportQueue) && (
+                  <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-line bg-card px-4 py-3.5">
+                    <div>
+                      <div className="flex items-center gap-1.5 text-[13px] font-medium text-ink">
+                        <ShieldCheck className="h-3.5 w-3.5 text-accent" strokeWidth={1.7} />
+                        Queue backup (Export / Import)
+                      </div>
+                      <div className="mt-0.5 text-xs text-ink-3">
+                        Save your download links to JSON before reinstalling Windows.
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {onExportQueue && (
+                        <button
+                          type="button"
+                          onClick={onExportQueue}
+                          className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line-strong bg-base px-3 text-xs font-medium text-ink transition-colors hover:bg-raised"
+                        >
+                          <Download className="h-3.5 w-3.5" strokeWidth={1.6} />
+                          Export JSON
+                        </button>
+                      )}
+                      {onImportQueue && (
+                        <label className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-lg border border-line-strong bg-card px-3 text-xs font-medium text-ink transition-colors hover:bg-raised">
+                          <Upload className="h-3.5 w-3.5" strokeWidth={1.6} />
+                          Import JSON
+                          <input
+                            type="file"
+                            accept="application/json,.json"
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              if (file) onImportQueue(file);
+                              e.target.value = "";
+                            }}
+                          />
+                        </label>
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 <div className="flex items-center justify-between rounded-xl border border-line bg-card px-4 py-3.5">
                   <div>
@@ -860,6 +930,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     { action: "Focus search", keys: "Ctrl + K" },
                     { action: "Add new URL", keys: "Ctrl + N" },
                     { action: "Open settings", keys: "Ctrl + ," },
+                    { action: "File properties", keys: "F2" },
+                    { action: "Open completed file", keys: "Enter" },
+                    { action: "Pause / resume", keys: "Space" },
+                    { action: "Move to trash", keys: "Del" },
                     { action: "Close modal, menu, or drawer", keys: "Esc" },
                   ].map((row) => (
                     <div key={row.action} className="flex items-center justify-between px-4 py-3.5">
@@ -916,26 +990,130 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
             {section === "about" && (
               <div className="max-w-xl space-y-6">
-                <div>
-                  <h2 className="text-lg font-medium text-ink">About</h2>
-                  <p className="mt-1 text-xs text-ink-3">
-                    Version information, redacted diagnostics export, and reset controls.
-                  </p>
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <h2 className="text-lg font-medium text-ink">About Zentra</h2>
+                      <span className="inline-flex items-center gap-1 rounded-full border border-accent-line bg-accent-muted px-2 py-0.5 font-mono text-[10.5px] font-semibold text-accent-ink">
+                        v0.3.0 Beta · Free
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-ink-3">
+                      Open-source MIT edition by Zero Gravity Coder (DuoDev Studio).
+                    </p>
+                  </div>
+                  {onCheckUpdates && (
+                    <button
+                      type="button"
+                      disabled={updateChecking}
+                      onClick={async () => {
+                        setUpdateChecking(true);
+                        try {
+                          const res = await onCheckUpdates();
+                          setUpdateResult(res);
+                        } finally {
+                          setUpdateChecking(false);
+                        }
+                      }}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-line-strong bg-card px-3 text-xs font-medium text-ink transition-colors hover:bg-raised disabled:opacity-50"
+                    >
+                      {updateChecking ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin text-accent" strokeWidth={1.8} />
+                      ) : (
+                        <RefreshCw className="h-3.5 w-3.5 text-ink-3" strokeWidth={1.7} />
+                      )}
+                      {updateChecking ? "Checking…" : "Check for updates"}
+                    </button>
+                  )}
                 </div>
 
+                {updateResult && (
+                  <div
+                    className={`rounded-xl border px-4 py-3 text-xs ${
+                      updateResult.error
+                        ? "border-semantic-warn/30 bg-semantic-warn-muted text-ink-2"
+                        : updateResult.updateAvailable
+                          ? "border-accent-line bg-accent-muted text-ink"
+                          : "border-line bg-card text-ink-2"
+                    }`}
+                  >
+                    {updateResult.error ? (
+                      <span>{updateResult.error}</span>
+                    ) : updateResult.updateAvailable ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-medium text-accent-ink">
+                          New release available: v{updateResult.latestVersion}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => onOpenExternalUrl?.(updateResult.releaseUrl)}
+                          className="inline-flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-[11px] font-medium text-accent-fg hover:bg-accent-hover"
+                        >
+                          Download
+                          <ExternalLink className="h-3 w-3" strokeWidth={1.8} />
+                        </button>
+                      </div>
+                    ) : (
+                      <span>
+                        You&apos;re up to date on <strong>v{updateResult.currentVersion} Beta</strong>.
+                        {updateResult.notes ? ` — ${updateResult.notes}` : ""}
+                      </span>
+                    )}
+                  </div>
+                )}
+
                 <div className="divide-y divide-line rounded-xl border border-line bg-card text-[13px]">
-                  <div className="flex items-center justify-between px-4 py-3.5">
+                  <div className="flex items-center justify-between px-4 py-3">
                     <span className="text-ink-2">Product</span>
                     <span className="font-medium text-ink">Zentra Download Manager</span>
                   </div>
-                  <div className="flex items-center justify-between px-4 py-3.5">
+                  <div className="flex items-center justify-between px-4 py-3">
                     <span className="text-ink-2">Version</span>
-                    <span className="font-mono tabular-nums text-ink">0.3.0</span>
+                    <span className="font-mono tabular-nums text-ink">0.3.0 Beta (Free)</span>
                   </div>
-                  <div className="flex items-center justify-between px-4 py-3.5">
+                  <div className="flex items-center justify-between px-4 py-3">
+                    <span className="text-ink-2">License</span>
+                    <span className="font-mono text-xs text-ink-2">MIT (Open Source)</span>
+                  </div>
+                  <div className="flex items-center justify-between px-4 py-3">
                     <span className="text-ink-2">Runtime</span>
                     <span className="font-mono text-xs text-ink-2">{platformLabel}</span>
                   </div>
+                </div>
+
+                {/* Early Access note */}
+                <div className="rounded-xl border border-line bg-sidebar px-4 py-3 text-xs leading-relaxed text-ink-2">
+                  <strong className="text-ink">Early Access (Free v1 Beta):</strong> Core downloading,
+                  browser extension, and local MCP stay free and open source under MIT. Optional
+                  future Pro / v2 tools may be offered separately later.
+                </div>
+
+                {/* Community Links */}
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => onOpenExternalUrl?.("https://www.youtube.com/@ZeroGravityCoder")}
+                    className="flex items-center justify-between rounded-xl border border-line bg-card px-4 py-3 text-left text-xs transition-colors hover:border-accent-line hover:bg-raised/60"
+                  >
+                    <div>
+                      <div className="font-medium text-ink">YouTube Channel</div>
+                      <div className="text-[11px] text-ink-3">Zero Gravity Coder</div>
+                    </div>
+                    <ExternalLink className="h-3.5 w-3.5 text-ink-3" strokeWidth={1.6} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenExternalUrl?.("https://github.com/studioduodev-hub/Zentra-IDM")
+                    }
+                    className="flex items-center justify-between rounded-xl border border-line bg-card px-4 py-3 text-left text-xs transition-colors hover:border-accent-line hover:bg-raised/60"
+                  >
+                    <div>
+                      <div className="font-medium text-ink">GitHub Repository</div>
+                      <div className="text-[11px] text-ink-3">studioduodev-hub/Zentra-IDM</div>
+                    </div>
+                    <ExternalLink className="h-3.5 w-3.5 text-ink-3" strokeWidth={1.6} />
+                  </button>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2.5">

@@ -388,6 +388,17 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_url(&self, id: &str, url: &str, host: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
+        let now = chrono::Utc::now().to_rfc3339();
+        conn.execute(
+            "UPDATE downloads SET url = ?1, host = ?2, error_code = NULL, error_message = NULL, updated_at = ?3 WHERE id = ?4",
+            params![url, host, now, id],
+        )
+        .map_err(|e| format!("Failed to refresh download link: {e}"))?;
+        Ok(())
+    }
+
     pub fn update_priority(&self, id: &str, priority: &str) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|_| "Database lock poisoned".to_string())?;
         let now = chrono::Utc::now().to_rfc3339();

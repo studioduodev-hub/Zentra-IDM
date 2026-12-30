@@ -17,7 +17,8 @@ use sysinfo::{Disks, System};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Manager, State, WindowEvent,
+    window::Color,
+    AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
 };
 use uuid::Uuid;
 
@@ -37,6 +38,352 @@ pub struct AppState {
     pub pending_popup: Mutex<Option<bridge::BridgeDownloadPopupPayload>>,
     pub pending_done: Mutex<Vec<DownloadRecord>>,
     pub notified_done_ids: Mutex<HashSet<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub release_url: String,
+    pub notes: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChecksumResult {
+    pub ok: bool,
+    pub sha256: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefenderScanResult {
+    pub available: bool,
+    pub clean: bool,
+    pub message: String,
+}
+
+fn is_newer_semver(current: &str, latest: &str) -> bool {
+    let parse = |s: &str| -> Vec<u64> {
+        s.trim()
+            .trim_start_matches('v')
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| p.parse::<u64>().ok())
+            .collect()
+    };
+    let c = parse(current);
+    let l = parse(latest);
+    for i in 0..c.len().max(l.len()) {
+        let cv = *c.get(i).unwrap_or(&0);
+        let lv = *l.get(i).unwrap_or(&0);
+        if lv > cv {
+            return true;
+        }
+        if lv < cv {
+            return false;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+fn close_splash_and_show_main(app: AppHandle) {
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.unminimize();
+        let _ = main.show();
+        let _ = main.set_focus();
+    }
+    if let Some(splash) = app.get_webview_window("splash") {
+        let _ = splash.destroy();
+    }
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let parsed = security::validate_http_url(&url).map_err(|e| e.to_string())?;
+    let target = parsed.to_string();
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", &target])
+            .creation_flags(0x08000000)
+            .spawn()
+            .map_err(|e| format!("Could not open browser: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("Could not open browser: {e}"))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&target)
+            .spawn()
+            .map_err(|e| format!("Could not open browser: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn check_for_updates() -> UpdateCheckResult {
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let fallback_url = "https://github.com/studioduodev-hub/Zentra-IDM/releases".to_string();
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .user_agent("Zentra-IDM/0.3.0")
+        .build()
+    {
+        Ok(c) => c,
+        Err(err) => {
+            return UpdateCheckResult {
+                current_version: current,
+                latest_version: None,
+                update_available: false,
+                release_url: fallback_url,
+                notes: None,
+                error: Some(err.to_string()),
+            };
+        }
+    };
+
+    let resp = match client
+        .get("https://api.github.com/repos/studioduodev-hub/Zentra-IDM/releases/latest")
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(_) => {
+            return UpdateCheckResult {
+                current_version: current,
+                latest_version: None,
+                update_available: false,
+                release_url: fallback_url,
+                notes: None,
+                error: Some("Could not reach GitHub. Check your internet connection.".to_string()),
+            };
+        }
+    };
+
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return UpdateCheckResult {
+            current_version: current.clone(),
+            latest_version: Some(current),
+            update_available: false,
+            release_url: fallback_url,
+            notes: Some("No public release tags published yet — you're on the latest Beta.".to_string()),
+            error: None,
+        };
+    }
+
+    if !resp.status().is_success() {
+        return UpdateCheckResult {
+            current_version: current,
+            latest_version: None,
+            update_available: false,
+            release_url: fallback_url,
+            notes: None,
+            error: Some(format!("GitHub returned HTTP {}", resp.status().as_u16())),
+        };
+    }
+
+    let json: serde_json::Value = match resp.json().await {
+        Ok(v) => v,
+        Err(_) => {
+            return UpdateCheckResult {
+                current_version: current,
+                latest_version: None,
+                update_available: false,
+                release_url: fallback_url,
+                notes: None,
+                error: Some("Could not parse release metadata.".to_string()),
+            };
+        }
+    };
+
+    let tag = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().trim_start_matches('v').to_string());
+    let release_url = json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or(fallback_url);
+    let notes = json
+        .get("body")
+        .and_then(|v| v.as_str())
+        .map(|s| s.lines().take(6).collect::<Vec<_>>().join("\n"));
+    let update_available = tag
+        .as_deref()
+        .map(|t| is_newer_semver(&current, t))
+        .unwrap_or(false);
+
+    UpdateCheckResult {
+        current_version: current,
+        latest_version: tag,
+        update_available,
+        release_url,
+        notes,
+        error: None,
+    }
+}
+
+#[tauri::command]
+async fn refresh_download_url(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    new_url: String,
+) -> Result<DownloadRecord, String> {
+    let parsed = security::validate_http_url(&new_url).map_err(|e| e.to_string())?;
+    let host = parsed.host_str().unwrap_or("unknown").to_string();
+    let rec = state
+        .db
+        .get_download(&id)?
+        .ok_or_else(|| "Download record not found.".to_string())?;
+    state.db.update_url(&id, parsed.as_str(), &host)?;
+    state.db.log_event(Some(&id), "info", "Download URL refreshed by user.");
+    engine::emit_updated(&app, &state.db, &id);
+    Ok(state.db.get_download(&id)?.unwrap_or(rec))
+}
+
+#[tauri::command]
+async fn verify_file_checksum(path: String) -> ChecksumResult {
+    let p = PathBuf::from(&path);
+    if !p.is_file() {
+        return ChecksumResult {
+            ok: false,
+            sha256: None,
+            error: Some("File not found on disk.".to_string()),
+        };
+    }
+
+    #[cfg(target_os = "windows")]
+    let out = {
+        use std::os::windows::process::CommandExt;
+        tokio::process::Command::new("certutil")
+            .args(["-hashfile", &path, "SHA256"])
+            .creation_flags(0x08000000)
+            .output()
+            .await
+    };
+    #[cfg(target_os = "macos")]
+    let out = tokio::process::Command::new("shasum")
+        .args(["-a", "256", &path])
+        .output()
+        .await;
+    #[cfg(target_os = "linux")]
+    let out = tokio::process::Command::new("sha256sum")
+        .arg(&path)
+        .output()
+        .await;
+
+    match out {
+        Ok(o) if o.status.success() => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            let hash = text
+                .lines()
+                .flat_map(|line| line.split_whitespace())
+                .find(|tok| tok.len() == 64 && tok.chars().all(|c| c.is_ascii_hexdigit()))
+                .map(|s| s.to_ascii_lowercase());
+            if let Some(h) = hash {
+                ChecksumResult {
+                    ok: true,
+                    sha256: Some(h),
+                    error: None,
+                }
+            } else {
+                ChecksumResult {
+                    ok: false,
+                    sha256: None,
+                    error: Some("Could not parse SHA-256 output.".to_string()),
+                }
+            }
+        }
+        Ok(o) => ChecksumResult {
+            ok: false,
+            sha256: None,
+            error: Some(String::from_utf8_lossy(&o.stderr).trim().to_string()),
+        },
+        Err(err) => ChecksumResult {
+            ok: false,
+            sha256: None,
+            error: Some(format!("Checksum tool unavailable: {err}")),
+        },
+    }
+}
+
+#[tauri::command]
+async fn scan_with_defender(path: String) -> DefenderScanResult {
+    let p = PathBuf::from(&path);
+    if !p.is_file() {
+        return DefenderScanResult {
+            available: false,
+            clean: false,
+            message: "File not found on disk.".to_string(),
+        };
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let candidates = [
+            r"C:\Program Files\Windows Defender\MpCmdRun.exe",
+            r"C:\Program Files (x86)\Windows Defender\MpCmdRun.exe",
+        ];
+        let Some(mp) = candidates.iter().find(|c| PathBuf::from(c).is_file()) else {
+            return DefenderScanResult {
+                available: false,
+                clean: false,
+                message: "Windows Defender scanner not found on this PC.".to_string(),
+            };
+        };
+        use std::os::windows::process::CommandExt;
+        match tokio::process::Command::new(mp)
+            .args(["-Scan", "-ScanType", "3", "-File", &path])
+            .creation_flags(0x08000000)
+            .output()
+            .await
+        {
+            Ok(o) if o.status.code() == Some(0) => DefenderScanResult {
+                available: true,
+                clean: true,
+                message: "Clean — no threats found by Windows Defender.".to_string(),
+            },
+            Ok(o) if o.status.code() == Some(2) => DefenderScanResult {
+                available: true,
+                clean: false,
+                message: "Warning — Windows Defender detected a potential threat.".to_string(),
+            },
+            Ok(o) => DefenderScanResult {
+                available: true,
+                clean: false,
+                message: format!("Defender returned code {:?}.", o.status.code()),
+            },
+            Err(err) => DefenderScanResult {
+                available: false,
+                clean: false,
+                message: format!("Could not run Defender scan: {err}"),
+            },
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        DefenderScanResult {
+            available: false,
+            clean: false,
+            message: "Windows Defender scan is only available on Windows.".to_string(),
+        }
+    }
 }
 
 #[tauri::command]
@@ -407,6 +754,20 @@ pub async fn queue_direct_download_internal(
     };
     let smart_sort = request.smart_sort.unwrap_or(true);
     let target_dir = ensure_writable_target_dir(&request.folder, &resolved_category, smart_sort)?;
+
+    // Pre-check available disk space when total file size is known.
+    if let Some(required) = request.total_bytes.filter(|&b| b > 0) {
+        if let Some(disk) = get_disk_space_info(Some(target_dir.to_string_lossy().to_string())) {
+            let safety_margin: u64 = 16 * 1024 * 1024; // 16 MB cushion
+            if disk.available_bytes < required.saturating_add(safety_margin) {
+                let avail_mb = disk.available_bytes / (1024 * 1024);
+                let need_mb = required / (1024 * 1024);
+                return Err(format!(
+                    "Not enough disk space ({avail_mb} MB free, need ~{need_mb} MB)."
+                ));
+            }
+        }
+    }
 
     let safe_dest = security::resolve_safe_destination(&target_dir, &safe_name)
         .ok_or_else(|| "Invalid destination path.".to_string())?;
@@ -1279,12 +1640,18 @@ pub fn run() {
             ensure_zentra_subfolders(&default_zentra_root());
             let db_path = data_dir.join("zentra.db");
             let db = Arc::new(Database::open(&db_path)?);
-            let wants_startup = db
+            let saved_settings_val = db
                 .load_settings()
                 .ok()
                 .flatten()
-                .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok())
+                .and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok());
+            let wants_startup = saved_settings_val
+                .as_ref()
                 .and_then(|v| v.get("startWithSystem").and_then(|b| b.as_bool()))
+                .unwrap_or(true);
+            let wants_splash = saved_settings_val
+                .as_ref()
+                .and_then(|v| v.get("showSplashOnStartup").and_then(|b| b.as_bool()))
                 .unwrap_or(true);
             ensure_autostart_on_launch(wants_startup);
             let engine = Arc::new(DownloadEngine::new()?);
@@ -1307,13 +1674,50 @@ pub fn run() {
             bridge::spawn_http_bridge_server(app.handle().clone());
 
             // Launch 100% silently in System Tray when started at OS login (`visible: false` prevents any flash).
-            if let Some(window) = app.get_webview_window("main") {
-                if std::env::args().any(|a| a == "--background") {
+            let is_background = std::env::args().any(|a| a == "--background");
+            if is_background {
+                if let Some(window) = app.get_webview_window("main") {
                     let _ = window.hide();
-                } else {
+                }
+            } else if wants_splash {
+                let splash_built = WebviewWindowBuilder::new(
+                    app,
+                    "splash",
+                    WebviewUrl::App("index.html?window=splash".into()),
+                )
+                .title("Zentra IDM")
+                .inner_size(480.0, 280.0)
+                .resizable(false)
+                .decorations(false)
+                .always_on_top(true)
+                .center()
+                .focused(true)
+                .background_color(Color(13, 15, 18, 255))
+                .build();
+
+                if splash_built.is_ok() {
+                    // Safety net: ensure main window ALWAYS appears even if splash WebView stalls.
+                    let splash_handle = app.handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(3800)).await;
+                        if let Some(main) = splash_handle.get_webview_window("main") {
+                            if !main.is_visible().unwrap_or(false) {
+                                let _ = main.unminimize();
+                                let _ = main.show();
+                                let _ = main.set_focus();
+                            }
+                        }
+                        if let Some(splash) = splash_handle.get_webview_window("splash") {
+                            let _ = splash.destroy();
+                        }
+                    });
+                } else if let Some(window) = app.get_webview_window("main") {
                     let _ = window.show();
                     let _ = window.set_focus();
                 }
+            } else if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
+                let _ = window.set_focus();
             }
 
             // System tray: keep Zentra running quietly in the background
@@ -1421,10 +1825,12 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // Closing window hides to system tray so downloads continue in background
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let _ = window.hide();
-                api.prevent_close();
+            // Closing main window hides to system tray so downloads continue in background
+            if window.label() == "main" {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    let _ = window.hide();
+                    api.prevent_close();
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -1452,6 +1858,12 @@ pub fn run() {
             get_pending_done,
             clear_pending_done,
             close_done_window,
+            close_splash_and_show_main,
+            open_external_url,
+            check_for_updates,
+            refresh_download_url,
+            verify_file_checksum,
+            scan_with_defender,
             update_download_category,
             update_download_priority,
             update_queue_order,
