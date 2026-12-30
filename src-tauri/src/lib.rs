@@ -195,7 +195,20 @@ async fn check_for_updates() -> UpdateCheckResult {
         };
     }
 
-    let json: serde_json::Value = match resp.json().await {
+    let body_text = match resp.text().await {
+        Ok(t) => t,
+        Err(_) => {
+            return UpdateCheckResult {
+                current_version: current,
+                latest_version: None,
+                update_available: false,
+                release_url: fallback_url,
+                notes: None,
+                error: Some("Could not read release metadata.".to_string()),
+            };
+        }
+    };
+    let json: serde_json::Value = match serde_json::from_str(&body_text) {
         Ok(v) => v,
         Err(_) => {
             return UpdateCheckResult {
