@@ -868,8 +868,9 @@ async fn handle_http_client(app: AppHandle, mut stream: TcpStream) -> Result<(),
             let state = app.state::<crate::AppState>();
             let trimmed = p.trim_start_matches("/api/downloads/");
             if let Some(id) = trimmed.strip_suffix("/pause") {
-                let sent = state.engine.send_control(id, crate::engine::ControlSignal::Pause).await;
-                if !sent {
+                let sent_http = state.engine.send_control(id, crate::engine::ControlSignal::Pause).await;
+                let sent_media = state.media_registry.send(id, media::MediaSignal::Pause).await;
+                if !sent_http && !sent_media {
                     let _ = state.db.update_status(id, "paused", None, None);
                     crate::engine::emit_updated(&app, &state.db, id);
                 }
@@ -882,11 +883,12 @@ async fn handle_http_client(app: AppHandle, mut stream: TcpStream) -> Result<(),
                                 let _ = state.db.update_status(&rec.id, "queued", None, None);
                                 crate::engine::emit_updated(&app, &state.db, &rec.id);
                                 let db = state.db.clone();
+                                let registry = state.media_registry.clone();
                                 let app_clone = app.clone();
                                 let rec_clone = rec.clone();
                                 tauri::async_runtime::spawn(async move {
                                     if let Err((code, msg)) =
-                                        media::run_ytdlp_download(&app_clone, &db, &rec_clone, None).await
+                                        media::run_ytdlp_download(&app_clone, &db, &registry, &rec_clone, None).await
                                     {
                                         let _ = db.update_status(&rec_clone.id, "failed", Some(&code), Some(&msg));
                                         db.log_event(Some(&rec_clone.id), "failed", &msg);

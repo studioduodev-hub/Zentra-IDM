@@ -31,6 +31,7 @@ const TRAY_ERROR_PNG: &[u8] = include_bytes!("../icons/tray-error.png");
 pub struct AppState {
     pub db: Arc<Database>,
     pub engine: Arc<DownloadEngine>,
+    pub media_registry: Arc<media::MediaRegistry>,
     pub sys: Mutex<System>,
     pub tray_status: Arc<AtomicU8>,
     pub pending_popup: Mutex<Option<bridge::BridgeDownloadPopupPayload>>,
@@ -350,6 +351,22 @@ async fn probe_download_url(
 }
 
 #[tauri::command]
+fn check_missing_files(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let items = state.db.list_downloads()?;
+    let missing: Vec<String> = items
+        .into_iter()
+        .filter(|rec| {
+            rec.deleted_at.is_none()
+                && rec.status == "completed"
+                && !rec.destination.trim().is_empty()
+                && !PathBuf::from(&rec.destination).is_file()
+        })
+        .map(|rec| rec.id)
+        .collect();
+    Ok(missing)
+}
+
+#[tauri::command]
 fn list_downloads(state: State<'_, AppState>) -> Result<Vec<DownloadRecord>, String> {
     state.db.list_downloads()
 }
@@ -501,8 +518,12 @@ async fn pause_download(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    let sent = state.engine.send_control(&id, ControlSignal::Pause).await;
-    if !sent {
+    let sent_http = state.engine.send_control(&id, ControlSignal::Pause).await;
+    let sent_media = state
+        .media_registry
+        .send(&id, media::MediaSignal::Pause)
+        .await;
+    if !sent_http && !sent_media {
         state.db.update_status(&id, "paused", None, None)?;
         engine::emit_updated(&app, &state.db, &id);
     }
@@ -526,11 +547,12 @@ async fn resume_download(
         let _ = state.db.update_status(&rec.id, "queued", None, None);
         engine::emit_updated(&app, &state.db, &rec.id);
         let db = state.db.clone();
+        let registry = state.media_registry.clone();
         let app_clone = app.clone();
         let rec_clone = rec.clone();
         tauri::async_runtime::spawn(async move {
             if let Err((code, msg)) =
-                media::run_ytdlp_download(&app_clone, &db, &rec_clone, None).await
+                media::run_ytdlp_download(&app_clone, &db, &registry, &rec_clone, None).await
             {
                 let _ = db.update_status(&rec_clone.id, "failed", Some(&code), Some(&msg));
                 db.log_event(Some(&rec_clone.id), "failed", &msg);
@@ -550,45 +572,53 @@ async fn redownload_item(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
-) -> Result<(), String> {
-    let mut rec = state
+) -> Result<DownloadRecord, String> {
+    let orig = state
         .db
         .get_download(&id)?
         .ok_or_else(|| "Download record not found.".to_string())?;
-    let _ = state.engine.send_control(&id, ControlSignal::Cancel).await;
-    tokio::time::sleep(Duration::from_millis(80)).await;
-    let _ = delete_download_files_from_disk(&rec).await;
-    let _ = state.db.clear_segments(&id);
-    rec.status = "queued".to_string();
-    rec.downloaded_bytes = 0;
-    rec.speed_bytes_per_sec = 0;
-    rec.error_code = None;
-    rec.error_message = None;
-    let _ = state.db.update_progress(&id, 0, rec.total_bytes, "queued");
-    let _ = state.db.update_status(&id, "queued", None, None);
-    state.db.log_event(Some(&id), "added", "Re-download started by user.");
-    engine::emit_updated(&app, &state.db, &id);
 
-    if media::is_media_page_url(&rec.url) {
-        let db = state.db.clone();
-        let app_clone = app.clone();
-        let rec_clone = rec.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Err((code, msg)) =
-                media::run_ytdlp_download(&app_clone, &db, &rec_clone, None).await
-            {
-                let _ = db.update_status(&rec_clone.id, "failed", Some(&code), Some(&msg));
-                db.log_event(Some(&rec_clone.id), "failed", &msg);
-                engine::emit_updated(&app_clone, &db, &rec_clone.id);
-            }
-        });
-        return Ok(());
+    // Save the re-download as a brand-new separate entry & non-conflicting file
+    // (e.g. "file (1).png") so the original file stays completely safe and untouched.
+    let target_folder = PathBuf::from(&orig.destination)
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let use_smart_sort = target_folder.trim().is_empty();
+
+    if media::is_media_page_url(&orig.url) {
+        return queue_media_download_internal(
+            &app,
+            StartMediaDownloadRequest {
+                url: orig.url,
+                filename: orig.safe_filename,
+                folder: target_folder,
+                category: orig.category,
+                smart_sort: Some(use_smart_sort),
+                format_id: None,
+            },
+        )
+        .await;
     }
 
-    state
-        .engine
-        .spawn_download(app, state.db.clone(), rec, false)
-        .await
+    queue_direct_download_internal(
+        &app,
+        StartDownloadRequest {
+            url: orig.url,
+            filename: orig.safe_filename,
+            folder: target_folder,
+            category: orig.category,
+            start_paused: false,
+            smart_sort: Some(use_smart_sort),
+            scheduled_at: None,
+            total_bytes: orig.total_bytes,
+            accepts_ranges: orig.accepts_ranges,
+            etag: orig.etag,
+            last_modified: orig.last_modified,
+            content_type: orig.content_type,
+        },
+    )
+    .await
 }
 
 #[tauri::command]
@@ -599,8 +629,12 @@ async fn cancel_download(
     delete_partial: bool,
 ) -> Result<(), String> {
     let rec_opt = state.db.get_download(&id)?;
-    let sent = state.engine.send_control(&id, ControlSignal::Cancel).await;
-    if !sent {
+    let sent_http = state.engine.send_control(&id, ControlSignal::Cancel).await;
+    let sent_media = state
+        .media_registry
+        .send(&id, media::MediaSignal::Cancel)
+        .await;
+    if !sent_http && !sent_media {
         state.db.update_status(&id, "cancelled", None, None)?;
         engine::emit_updated(&app, &state.db, &id);
     }
@@ -617,7 +651,9 @@ async fn cancel_download(
 
 #[tauri::command]
 async fn pause_all_downloads(state: State<'_, AppState>) -> Result<usize, String> {
-    Ok(state.engine.pause_all().await)
+    let http_count = state.engine.pause_all().await;
+    let media_count = state.media_registry.pause_all().await;
+    Ok(http_count + media_count)
 }
 
 async fn remove_file_with_retry(path: &PathBuf) -> Result<bool, String> {
@@ -713,6 +749,10 @@ async fn trash_download(
 ) -> Result<(), String> {
     let rec_opt = state.db.get_download(&id)?;
     let _ = state.engine.send_control(&id, ControlSignal::Cancel).await;
+    let _ = state
+        .media_registry
+        .send(&id, media::MediaSignal::Cancel)
+        .await;
     if delete_file.unwrap_or(false) {
         if let Some(rec) = rec_opt {
             delete_download_files_from_disk(&rec).await?;
@@ -753,6 +793,10 @@ async fn remove_download(
 ) -> Result<(), String> {
     let rec_opt = state.db.get_download(&id)?;
     let _ = state.engine.send_control(&id, ControlSignal::Cancel).await;
+    let _ = state
+        .media_registry
+        .send(&id, media::MediaSignal::Cancel)
+        .await;
     if delete_file.unwrap_or(false) {
         if let Some(rec) = rec_opt {
             delete_download_files_from_disk(&rec).await?;
@@ -875,13 +919,15 @@ pub async fn queue_media_download_internal(
     engine::emit_updated(app, &state.db, &record.id);
 
     let db = state.db.clone();
+    let registry = state.media_registry.clone();
     let app_clone = app.clone();
     let rec_clone = record.clone();
     let format_id = request.format_id.clone();
 
     tauri::async_runtime::spawn(async move {
         if let Err((code, msg)) =
-            media::run_ytdlp_download(&app_clone, &db, &rec_clone, format_id.as_deref()).await
+            media::run_ytdlp_download(&app_clone, &db, &registry, &rec_clone, format_id.as_deref())
+                .await
         {
             let _ = db.update_status(&rec_clone.id, "failed", Some(&code), Some(&msg));
             db.log_event(Some(&rec_clone.id), "failed", &msg);
@@ -1245,10 +1291,12 @@ pub fn run() {
             let mut sys = System::new();
             sys.refresh_cpu_usage();
 
+            let media_registry = Arc::new(media::MediaRegistry::new());
             let tray_status = Arc::new(AtomicU8::new(0));
             app.manage(AppState {
                 db,
                 engine,
+                media_registry,
                 sys: Mutex::new(sys),
                 tray_status: tray_status.clone(),
                 pending_popup: Mutex::new(None),
@@ -1334,11 +1382,12 @@ pub fn run() {
                             engine::emit_updated(&sched_handle, &state.db, &rec.id);
                             if media::is_media_page_url(&rec.url) {
                                 let db = state.db.clone();
+                                let registry = state.media_registry.clone();
                                 let app_clone = sched_handle.clone();
                                 let rec_clone = rec.clone();
                                 tauri::async_runtime::spawn(async move {
                                     if let Err((code, msg)) =
-                                        media::run_ytdlp_download(&app_clone, &db, &rec_clone, None).await
+                                        media::run_ytdlp_download(&app_clone, &db, &registry, &rec_clone, None).await
                                     {
                                         let _ = db.update_status(&rec_clone.id, "failed", Some(&code), Some(&msg));
                                         db.log_event(Some(&rec_clone.id), "failed", &msg);
@@ -1386,6 +1435,7 @@ pub fn run() {
             sanitize_download_filename,
             probe_download_url,
             list_downloads,
+            check_missing_files,
             start_download,
             pause_download,
             resume_download,

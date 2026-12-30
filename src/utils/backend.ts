@@ -412,6 +412,17 @@ export async function apiOpenFile(mode: BackendMode, path: string): Promise<void
   }
 }
 
+export async function apiCheckMissingFiles(mode: BackendMode): Promise<string[]> {
+  if (mode === "tauri") {
+    try {
+      return await invoke<string[]>("check_missing_files");
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
 export async function apiPatchDownload(
   mode: BackendMode,
   id: string,

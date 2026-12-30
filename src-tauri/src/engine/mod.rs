@@ -356,6 +356,9 @@ impl DownloadEngine {
                 match res {
                     Ok(()) => break Ok(()),
                     Err((code, _msg, retryable)) if retryable => {
+                        if matches!(*rx.borrow(), ControlSignal::Pause | ControlSignal::Cancel) {
+                            break Ok(());
+                        }
                         let bytes_after = db
                             .get_download(&id)
                             .ok()

@@ -9,12 +9,90 @@ use crate::engine::{emit_updated, ProgressPayload};
 use crate::security;
 use crate::storage::{Database, DownloadRecord};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
+use tokio::sync::{watch, Mutex as TokioMutex};
 use tauri::{AppHandle, Emitter};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaSignal {
+    Run,
+    Pause,
+    Cancel,
+}
+
+/// Tracks active `yt-dlp` downloads so Pause, Pause All, and Cancel immediately
+/// terminate the process tree without overwriting status or auto-resuming.
+#[derive(Default)]
+pub struct MediaRegistry {
+    active: TokioMutex<HashMap<String, (u64, watch::Sender<MediaSignal>)>>,
+    next_token: std::sync::atomic::AtomicU64,
+}
+
+impl MediaRegistry {
+    pub fn new() -> Self {
+        Self {
+            active: TokioMutex::new(HashMap::new()),
+            next_token: std::sync::atomic::AtomicU64::new(1),
+        }
+    }
+
+    pub async fn register(&self, id: &str) -> (u64, watch::Receiver<MediaSignal>) {
+        let token = self
+            .next_token
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = watch::channel(MediaSignal::Run);
+        let mut guard = self.active.lock().await;
+        if let Some((_, prev)) = guard.insert(id.to_string(), (token, tx)) {
+            let _ = prev.send(MediaSignal::Cancel);
+        }
+        (token, rx)
+    }
+
+    pub async fn send(&self, id: &str, signal: MediaSignal) -> bool {
+        let guard = self.active.lock().await;
+        if let Some((_, tx)) = guard.get(id) {
+            tx.send(signal).is_ok()
+        } else {
+            false
+        }
+    }
+
+    pub async fn pause_all(&self) -> usize {
+        let guard = self.active.lock().await;
+        let mut count = 0usize;
+        for (_, tx) in guard.values() {
+            if tx.send(MediaSignal::Pause).is_ok() {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    pub async fn remove(&self, id: &str, token: u64) {
+        let mut guard = self.active.lock().await;
+        if guard.get(id).map(|(t, _)| *t) == Some(token) {
+            guard.remove(id);
+        }
+    }
+}
+
+async fn kill_process_tree(child: &mut tokio::process::Child) {
+    #[cfg(target_os = "windows")]
+    if let Some(pid) = child.id() {
+        let mut kill_cmd = std::process::Command::new("taskkill");
+        kill_cmd.args(["/F", "/T", "/PID", &pid.to_string()]);
+        use std::os::windows::process::CommandExt;
+        kill_cmd.creation_flags(CREATE_NO_WINDOW);
+        let _ = kill_cmd.status();
+    }
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+}
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -514,9 +592,12 @@ fn parse_num_u64(raw: &str) -> Option<u64> {
 }
 
 /// Runs a safe `yt-dlp` download and streams real progress updates to the UI.
+/// Supports true Pause (stops process tree immediately, keeps `.part`, NEVER auto-resumes),
+/// Resume (`--continue` from `.part`), and Cancel.
 pub async fn run_ytdlp_download(
     app: &AppHandle,
     db: &Arc<Database>,
+    registry: &Arc<MediaRegistry>,
     record: &DownloadRecord,
     format_id: Option<&str>,
 ) -> Result<(), (String, String)> {
@@ -530,6 +611,7 @@ pub async fn run_ytdlp_download(
             .map_err(|e| ("IO_ERROR".to_string(), format!("Cannot create folder: {e}")))?;
     }
 
+    let (token, mut rx) = registry.register(&record.id).await;
     let _ = db.update_status(&record.id, "downloading", None, None);
     emit_updated(app, db, &record.id);
 
@@ -538,15 +620,16 @@ pub async fn run_ytdlp_download(
 
     let mut cmd = Command::new(resolve_tool_bin("yt-dlp"));
     cmd.arg("--no-playlist")
+        .arg("--continue")
         .arg("--newline")
         .arg("--no-warnings")
         .arg("--no-mtime")
         .arg("--socket-timeout")
         .arg("20")
         .arg("--retries")
-        .arg("3")
+        .arg("2")
         .arg("--fragment-retries")
-        .arg("3")
+        .arg("2")
         .arg("--progress-template")
         .arg("download:ZENTRA|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s")
         .arg("-o")
@@ -591,9 +674,16 @@ pub async fn run_ytdlp_download(
     #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|_| ("MEDIA_MISSING".to_string(), "Media engine isn't available on this PC.".to_string()))?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => {
+            registry.remove(&record.id, token).await;
+            return Err((
+                "MEDIA_MISSING".to_string(),
+                "Media engine isn't available on this PC.".to_string(),
+            ));
+        }
+    };
 
     let stderr_handle = child.stderr.take().map(|stderr| {
         tokio::spawn(async move {
@@ -609,29 +699,104 @@ pub async fn run_ytdlp_download(
         })
     });
 
+    let mut stopped_signal: Option<MediaSignal> = None;
+
     if let Some(stdout) = child.stdout.take() {
         let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Some((downloaded, total, speed)) = parse_ytdlp_progress_line(&line) {
-                let _ = db.update_progress(&record.id, downloaded, total, "downloading");
-                let _ = app.emit(
-                    "download-progress",
-                    ProgressPayload {
-                        id: record.id.clone(),
-                        downloaded_bytes: downloaded,
-                        total_bytes: total,
-                        speed_bytes_per_sec: speed,
-                        status: "downloading".to_string(),
-                    },
-                );
+        loop {
+            tokio::select! {
+                changed = rx.changed() => {
+                    if changed.is_ok() {
+                        let sig = *rx.borrow();
+                        if sig != MediaSignal::Run {
+                            stopped_signal = Some(sig);
+                            kill_process_tree(&mut child).await;
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                line_res = lines.next_line() => {
+                    match line_res {
+                        Ok(Some(line)) => {
+                            if *rx.borrow() != MediaSignal::Run {
+                                stopped_signal = Some(*rx.borrow());
+                                kill_process_tree(&mut child).await;
+                                break;
+                            }
+                            if let Some((downloaded, total, speed)) = parse_ytdlp_progress_line(&line) {
+                                let _ = db.update_progress(&record.id, downloaded, total, "downloading");
+                                let _ = app.emit(
+                                    "download-progress",
+                                    ProgressPayload {
+                                        id: record.id.clone(),
+                                        downloaded_bytes: downloaded,
+                                        total_bytes: total,
+                                        speed_bytes_per_sec: speed,
+                                        status: "downloading".to_string(),
+                                    },
+                                );
+                            }
+                        }
+                        Ok(None) | Err(_) => break,
+                    }
+                }
             }
         }
     }
 
-    let status = child
-        .wait()
-        .await
-        .map_err(|_| ("MEDIA_FAILED".to_string(), "Can't download this link right now.".to_string()))?;
+    if let Some(sig) = stopped_signal.or_else(|| {
+        let current = *rx.borrow();
+        if current != MediaSignal::Run {
+            Some(current)
+        } else {
+            None
+        }
+    }) {
+        registry.remove(&record.id, token).await;
+        match sig {
+            MediaSignal::Pause => {
+                let _ = db.update_status(&record.id, "paused", None, None);
+                db.log_event(Some(&record.id), "paused", "Paused by user.");
+            }
+            MediaSignal::Cancel => {
+                let _ = db.update_status(&record.id, "cancelled", None, None);
+                db.log_event(Some(&record.id), "cancelled", "Cancelled by user.");
+            }
+            MediaSignal::Run => {}
+        }
+        emit_updated(app, db, &record.id);
+        return Ok(());
+    }
+
+    let status = tokio::select! {
+        changed = rx.changed() => {
+            if changed.is_ok() && *rx.borrow() != MediaSignal::Run {
+                let sig = *rx.borrow();
+                kill_process_tree(&mut child).await;
+                registry.remove(&record.id, token).await;
+                if sig == MediaSignal::Pause {
+                    let _ = db.update_status(&record.id, "paused", None, None);
+                    db.log_event(Some(&record.id), "paused", "Paused by user.");
+                } else {
+                    let _ = db.update_status(&record.id, "cancelled", None, None);
+                }
+                emit_updated(app, db, &record.id);
+                return Ok(());
+            }
+            child
+                .wait()
+                .await
+                .map_err(|_| ("MEDIA_FAILED".to_string(), "Can't download this link right now.".to_string()))?
+        }
+        wait_res = child.wait() => {
+            wait_res
+                .map_err(|_| ("MEDIA_FAILED".to_string(), "Can't download this link right now.".to_string()))?
+        }
+    };
+
+    registry.remove(&record.id, token).await;
 
     let stderr_text = match stderr_handle {
         Some(h) => h.await.unwrap_or_default(),

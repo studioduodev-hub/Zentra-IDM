@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  apiCheckMissingFiles,
   apiClearStats,
   apiEmptyTrash,
   apiGetAutostart,
@@ -80,6 +81,7 @@ import {
   type ConfirmStartOptions,
 } from "./components/ConfirmPopupModal";
 import { DownloadCompleteModal } from "./components/DownloadCompleteModal";
+import { CustomSelect } from "./components/Dropdown";
 import { SegmentedProgressBar } from "./components/SegmentedProgressBar";
 import { FileContextMenu } from "./components/FileContextMenu";
 import { NotificationCenter } from "./components/NotificationCenter";
@@ -174,6 +176,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [detailId, setDetailId] = useState<string | null>(null);
+  const [missingFileIds, setMissingFileIds] = useState<Set<string>>(new Set());
   const [detailsModalItemId, setDetailsModalItemId] = useState<string | null>(null);
   const [propertiesItemId, setPropertiesItemId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
@@ -293,6 +296,32 @@ export default function App() {
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [settings.sidebarOpen, detailId, propertiesItemId, detailsModalItemId]);
+
+  // Detect downloaded files that were deleted/moved outside Zentra (File Explorer)
+  useEffect(() => {
+    if (backendMode !== "tauri") return;
+    let active = true;
+    const check = () => {
+      if (document.visibilityState === "hidden") return;
+      void apiCheckMissingFiles("tauri").then((ids) => {
+        if (!active) return;
+        setMissingFileIds((prev) => {
+          if (prev.size === ids.length && ids.every((id) => prev.has(id))) {
+            return prev;
+          }
+          return new Set(ids);
+        });
+      });
+    };
+    check();
+    window.addEventListener("focus", check);
+    const timer = window.setInterval(check, 8000);
+    return () => {
+      active = false;
+      window.removeEventListener("focus", check);
+      window.clearInterval(timer);
+    };
+  }, [backendMode, downloads.length]);
 
   // Connect to REAL backend: Tauri 2 Rust engine OR local real Node.js engine (127.0.0.1:49322)
   useEffect(() => {
@@ -1114,7 +1143,12 @@ export default function App() {
     try {
       await apiOpenFile(backendMode, item.destination);
     } catch (err) {
-      notify("failed", "Could not open file", String(err));
+      if (backendMode === "tauri") {
+        void apiCheckMissingFiles("tauri").then((ids) =>
+          setMissingFileIds(new Set(ids))
+        );
+      }
+      notify("failed", "File missing on disk", "Use Download again to restore it.");
     }
   };
 
@@ -2074,8 +2108,8 @@ export default function App() {
                   </div>
                 </div>
               )}
-              <div className="min-h-0 flex-1 overflow-auto">
-              <table className="w-full min-w-[660px] border-collapse text-left text-[13px]">
+              <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
+              <table className="w-full table-fixed border-collapse text-left text-[13px]">
                 <thead className="sticky top-0 z-10 border-b border-line bg-base/95 text-xs font-normal text-ink-3 backdrop-blur-sm">
                   <tr>
                     <th className="w-11 px-4 py-2.5">
@@ -2094,32 +2128,42 @@ export default function App() {
                         Name {sortKey === "safeFilename" ? (sortAsc ? "↑" : "↓") : ""}
                       </button>
                     </th>
-                    <th className="w-28 px-2 py-3 text-right">
+                    <th className="w-[100px] whitespace-nowrap px-2 py-3 text-right">
                       <button
                         type="button"
                         onClick={() => handleSort("totalBytes")}
-                        className="transition-colors hover:text-ink"
+                        className="inline-flex items-center gap-1 whitespace-nowrap transition-colors hover:text-ink"
                       >
                         Size {sortKey === "totalBytes" ? (sortAsc ? "↑" : "↓") : ""}
                       </button>
                     </th>
-                    <th className="w-48 px-4 py-3">
+                    <th className="w-52 whitespace-nowrap px-4 py-3">
                       <button
                         type="button"
                         onClick={() => handleSort("status")}
-                        className="transition-colors hover:text-ink"
+                        className="inline-flex items-center gap-1 whitespace-nowrap transition-colors hover:text-ink"
                       >
                         Status {sortKey === "status" ? (sortAsc ? "↑" : "↓") : ""}
                       </button>
                     </th>
-                    <th className="w-24 px-2 py-3 text-right">Time left</th>
-                    <th className="w-28 px-4 py-3 text-right">
+                    <th className="hidden w-[92px] whitespace-nowrap px-2 py-3 text-right xl:table-cell">
+                      Time left
+                    </th>
+                    <th
+                      className={`${
+                        sidebarFilter === "trash"
+                          ? "w-24"
+                          : "hidden w-[116px] lg:table-cell"
+                      } whitespace-nowrap pl-2 pr-5 py-3 text-right`}
+                    >
                       <button
                         type="button"
                         onClick={() => handleSort("updatedAt")}
-                        className="transition-colors hover:text-ink"
+                        className="inline-flex items-center gap-1 whitespace-nowrap transition-colors hover:text-ink"
                       >
-                        Modified {sortKey === "updatedAt" ? (sortAsc ? "↑" : "↓") : ""}
+                        {sidebarFilter === "trash"
+                          ? "Action"
+                          : `Modified ${sortKey === "updatedAt" ? (sortAsc ? "↑" : "↓") : ""}`}
                       </button>
                     </th>
                   </tr>
@@ -2184,13 +2228,16 @@ export default function App() {
                             />
                           </td>
 
-                          <td className="px-2">
-                            <div className="flex items-center gap-3">
+                          <td className="max-w-0 px-2">
+                            <div className="flex min-w-0 items-center gap-3">
                               <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-line bg-sidebar text-ink-3">
                                 <Icon className="h-4 w-4" strokeWidth={1.5} />
                               </div>
-                              <div className="min-w-0">
-                                <div className="truncate font-medium text-ink">
+                              <div className="min-w-0 flex-1">
+                                <div
+                                  className="truncate font-medium text-ink"
+                                  title={item.safeFilename}
+                                >
                                   {item.safeFilename}
                                 </div>
                                 <div className="truncate text-xs text-ink-3">
@@ -2200,7 +2247,7 @@ export default function App() {
                             </div>
                           </td>
 
-                          <td className="px-2 text-right font-mono text-xs tabular-nums text-ink-2">
+                          <td className="whitespace-nowrap px-2 text-right font-mono text-xs tabular-nums text-ink-2">
                             {item.status === "downloading" && !item.totalBytes
                               ? "Connecting"
                               : formatBytes(item.totalBytes)}
@@ -2208,21 +2255,52 @@ export default function App() {
 
                           <td className="px-4">
                             {item.status === "completed" ? (
-                              <div className="space-y-1.5">
-                                <div className="flex items-center justify-between text-xs">
-                                  <span className="inline-flex items-center gap-1.5 font-medium text-accent-ink">
-                                    <CheckCircle2
-                                      className="h-3.5 w-3.5 text-accent"
-                                      strokeWidth={1.7}
-                                    />
-                                    Complete
-                                  </span>
-                                  <span className="font-mono text-[10.5px] tabular-nums text-ink-3">
-                                    Merged
-                                  </span>
+                              missingFileIds.has(item.id) ? (
+                                <div
+                                  className="space-y-1.5"
+                                  title="Downloaded earlier, but this file is missing from disk (deleted or moved). Click Again to re-download."
+                                >
+                                  <div className="flex items-center justify-between gap-2 text-xs">
+                                    <span className="inline-flex items-center gap-1.5 font-medium text-semantic-warn">
+                                      <AlertTriangle
+                                        className="h-3.5 w-3.5 shrink-0"
+                                        strokeWidth={1.8}
+                                      />
+                                      Downloaded · Missing
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void handleRedownload(item.id);
+                                      }}
+                                      className="rounded border border-semantic-warn/30 bg-semantic-warn-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-semantic-warn transition-colors hover:bg-semantic-warn hover:text-white"
+                                      title="Download a fresh copy"
+                                    >
+                                      Again
+                                    </button>
+                                  </div>
+                                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-semantic-warn-muted">
+                                    <div className="h-full w-full bg-semantic-warn/55" />
+                                  </div>
                                 </div>
-                                <SegmentedProgressBar progress={100} status="completed" />
-                              </div>
+                              ) : (
+                                <div className="space-y-1.5">
+                                  <div className="flex items-center justify-between gap-2 whitespace-nowrap text-xs">
+                                    <span className="inline-flex items-center gap-1.5 font-medium text-accent-ink">
+                                      <CheckCircle2
+                                        className="h-3.5 w-3.5 shrink-0 text-accent"
+                                        strokeWidth={1.7}
+                                      />
+                                      Complete
+                                    </span>
+                                    <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-ink-3">
+                                      Merged
+                                    </span>
+                                  </div>
+                                  <SegmentedProgressBar progress={100} status="completed" />
+                                </div>
+                              )
                             ) : item.status === "paused" ? (
                               <div className="space-y-1.5">
                                 <div className="flex items-center justify-between gap-2 text-xs">
@@ -2333,13 +2411,13 @@ export default function App() {
                               </div>
                             ) : (
                               <div className="space-y-1.5">
-                                <div className="flex items-center justify-between font-mono text-xs tabular-nums">
+                                <div className="flex items-center justify-between gap-2 whitespace-nowrap font-mono text-xs tabular-nums">
                                   <span className="font-medium text-semantic-warn">
                                     {item.totalBytes
                                       ? `${progress}%`
                                       : formatBytes(item.downloadedBytes)}
                                   </span>
-                                  <span className="text-ink-3">
+                                  <span className="shrink-0 text-ink-3">
                                     {formatSpeed(item.speedBytesPerSec)}
                                   </span>
                                 </div>
@@ -2358,7 +2436,7 @@ export default function App() {
                             )}
                           </td>
 
-                          <td className="px-2 text-right font-mono text-xs tabular-nums text-ink-2">
+                          <td className="hidden whitespace-nowrap px-2 text-right font-mono text-xs tabular-nums text-ink-2 xl:table-cell">
                             {item.status === "downloading"
                               ? formatEta(
                                   item.totalBytes,
@@ -2368,7 +2446,13 @@ export default function App() {
                               : "—"}
                           </td>
 
-                          <td className="px-4 text-right text-xs text-ink-3">
+                          <td
+                            className={`${
+                              sidebarFilter === "trash"
+                                ? ""
+                                : "hidden lg:table-cell"
+                            } whitespace-nowrap pl-2 pr-5 text-right text-xs text-ink-3`}
+                          >
                             {sidebarFilter === "trash" ? (
                               <button
                                 type="button"
@@ -2532,7 +2616,15 @@ export default function App() {
                   </div>
                   <div className="rounded-lg border border-line bg-base px-3 py-2">
                     <div className="text-[10.5px] text-ink-3">Status</div>
-                    <div className="mt-0.5 font-medium capitalize text-ink">{propItem.status}</div>
+                    <div
+                      className={`mt-0.5 font-medium capitalize ${
+                        missingFileIds.has(propItem.id) ? "text-semantic-warn" : "text-ink"
+                      }`}
+                    >
+                      {missingFileIds.has(propItem.id)
+                        ? "Downloaded (Missing)"
+                        : propItem.status}
+                    </div>
                   </div>
                   <div className="rounded-lg border border-line bg-base px-3 py-2">
                     <div className="text-[10.5px] text-ink-3">Location</div>
@@ -2558,20 +2650,19 @@ export default function App() {
                   <label htmlFor="prop-category" className="mb-1 block text-[11px] text-ink-3">
                     Category
                   </label>
-                  <select
+                  <CustomSelect<DownloadCategory>
                     id="prop-category"
                     value={propItem.category}
-                    onChange={(e) =>
-                      handleCategoryChange(propItem.id, e.target.value as DownloadCategory)
-                    }
-                    className="h-9 w-full rounded-lg border border-line-strong bg-base px-3 text-xs font-medium text-ink focus:border-accent focus:outline-none"
-                  >
-                    {(Object.keys(CATEGORY_LABELS) as DownloadCategory[]).map((cat) => (
-                      <option key={cat} value={cat}>
-                        {CATEGORY_LABELS[cat]}
-                      </option>
-                    ))}
-                  </select>
+                    options={(Object.keys(CATEGORY_LABELS) as DownloadCategory[]).map((cat) => ({
+                      value: cat,
+                      label: CATEGORY_LABELS[cat],
+                    }))}
+                    onChange={(cat) => handleCategoryChange(propItem.id, cat)}
+                    ariaLabel="Change file category"
+                  />
+                  <p className="mt-1 text-[10.5px] text-ink-3">
+                    Only changes Zentra&apos;s folder tab — your file stays safe on disk.
+                  </p>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line pt-3">
@@ -2582,13 +2673,25 @@ export default function App() {
                   >
                     Show in folder
                   </button>
-                  {propItem.status === "completed" && (
+                  {propItem.status === "completed" && !missingFileIds.has(propItem.id) && (
                     <button
                       type="button"
                       onClick={() => void handleOpenFile(propItem)}
                       className="h-8 rounded-lg bg-accent px-3.5 font-medium text-accent-fg hover:bg-accent-hover"
                     >
                       Open
+                    </button>
+                  )}
+                  {missingFileIds.has(propItem.id) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void handleRedownload(propItem.id);
+                        setPropertiesItemId(null);
+                      }}
+                      className="h-8 rounded-lg bg-accent px-3.5 font-medium text-accent-fg hover:bg-accent-hover"
+                    >
+                      Download again
                     </button>
                   )}
                   <button
