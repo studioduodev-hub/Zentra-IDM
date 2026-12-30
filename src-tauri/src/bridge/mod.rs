@@ -878,7 +878,24 @@ async fn handle_http_client(app: AppHandle, mut stream: TcpStream) -> Result<(),
                 match state.db.get_download(id) {
                     Ok(Some(rec)) => {
                         if rec.status != "completed" {
-                            let _ = state.engine.spawn_download(app.clone(), state.db.clone(), rec, true).await;
+                            if media::is_media_page_url(&rec.url) {
+                                let _ = state.db.update_status(&rec.id, "queued", None, None);
+                                crate::engine::emit_updated(&app, &state.db, &rec.id);
+                                let db = state.db.clone();
+                                let app_clone = app.clone();
+                                let rec_clone = rec.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    if let Err((code, msg)) =
+                                        media::run_ytdlp_download(&app_clone, &db, &rec_clone, None).await
+                                    {
+                                        let _ = db.update_status(&rec_clone.id, "failed", Some(&code), Some(&msg));
+                                        db.log_event(Some(&rec_clone.id), "failed", &msg);
+                                        crate::engine::emit_updated(&app_clone, &db, &rec_clone.id);
+                                    }
+                                });
+                            } else {
+                                let _ = state.engine.spawn_download(app.clone(), state.db.clone(), rec, true).await;
+                            }
                         }
                         write_http_response(&mut stream, "200 OK", &origin, r#"{"ok":true}"#).await;
                     }

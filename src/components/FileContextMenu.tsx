@@ -3,6 +3,7 @@ import {
   Activity,
   ArrowDown,
   ArrowUp,
+  Check,
   ChevronLeft,
   ChevronRight,
   Copy,
@@ -35,6 +36,7 @@ interface FileContextMenuProps {
   onMoveQueue: (id: string, direction: "up" | "down") => void;
   onCopyLink: (url: string) => void;
   onShowDetails: (id: string) => void;
+  onShowProperties: (id: string) => void;
   onDelete: (id: string) => void;
   onDeleteWithFiles: (id: string) => void;
 }
@@ -68,6 +70,7 @@ export const FileContextMenu: React.FC<FileContextMenuProps> = ({
   onMoveQueue,
   onCopyLink,
   onShowDetails,
+  onShowProperties,
   onDelete,
   onDeleteWithFiles,
 }) => {
@@ -86,6 +89,10 @@ export const FileContextMenu: React.FC<FileContextMenuProps> = ({
       top: Math.max(12, Math.min(y, maxY)),
     });
   }, [x, y, item]);
+
+  useEffect(() => {
+    setCatOpen(false);
+  }, [item, x, y]);
 
   useEffect(() => {
     if (!item) return;
@@ -131,6 +138,7 @@ export const FileContextMenu: React.FC<FileContextMenuProps> = ({
       disabled={disabled}
       onClick={() => {
         if (disabled) return;
+        setCatOpen(false);
         onClick();
         onClose();
       }}
@@ -237,7 +245,9 @@ export const FileContextMenu: React.FC<FileContextMenuProps> = ({
               <button
                 key={cat}
                 type="button"
-                onClick={() => {
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setCatOpen(false);
                   onMoveCategory(item.id, cat);
                   onClose();
                 }}
@@ -248,6 +258,9 @@ export const FileContextMenu: React.FC<FileContextMenuProps> = ({
                 }`}
               >
                 <span>{CATEGORY_LABELS[cat]}</span>
+                {item.category === cat && (
+                  <Check className="h-3.5 w-3.5 shrink-0 text-accent" strokeWidth={2} />
+                )}
               </button>
             ))}
           </div>
@@ -282,7 +295,7 @@ export const FileContextMenu: React.FC<FileContextMenuProps> = ({
         label="Properties..."
         icon={Info}
         shortcut="F2"
-        onClick={() => onShowDetails(item.id)}
+        onClick={() => onShowProperties(item.id)}
       />
 
       <div className="my-1 border-t border-line" />

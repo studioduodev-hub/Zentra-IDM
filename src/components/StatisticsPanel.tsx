@@ -62,7 +62,7 @@ export const StatisticsPanel: React.FC<StatisticsPanelProps> = ({
         <div>
           <h2 className="text-lg font-medium text-ink">Statistics</h2>
           <p className="mt-1 text-xs text-ink-3">
-            Run <span className="font-mono font-medium">START-ZENTRA.bat</span> to view your real persistent download history.
+            Open the <span className="font-medium">Zentra</span> app to view your real persistent download history.
           </p>
         </div>
       </div>

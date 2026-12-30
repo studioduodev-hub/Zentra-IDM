@@ -91,7 +91,7 @@ const TOOLS = [
   },
   {
     name: "zentra_stats",
-    description: "Read persistent download statistics (today, 7d, 30d, all-time, top sites, categories, recent history). Survives file deletion.",
+    description: "Read download statistics (total, completed, active, failed, by category and host).",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
   },
 ];
@@ -245,7 +245,7 @@ rl.on("line", async (line) => {
           content: [
             {
               type: "text",
-              text: `Zentra MCP error: ${err.message}. Make sure START-ZENTRA.bat is running on ${ENGINE}.`,
+              text: `Zentra MCP error: ${err.message}. Make sure the Zentra app is running on ${ENGINE}.`,
             },
           ],
         },

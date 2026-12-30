@@ -169,7 +169,7 @@ export async function apiStartDownload(
     }
     return (await res.json()) as DownloadItem;
   }
-  throw new Error("Start Zentra backend first (run START-ZENTRA.bat).");
+  throw new Error("Open the Zentra app first.");
 }
 
 export async function apiStartMediaDownload(
@@ -204,7 +204,7 @@ export async function apiStartMediaDownload(
     }
     return (await res.json()) as DownloadItem;
   }
-  throw new Error("Start Zentra backend first (run START-ZENTRA.bat).");
+  throw new Error("Open the Zentra app first.");
 }
 
 export async function apiFetchMediaFormats(
@@ -364,11 +364,15 @@ export async function apiCloseDoneWindow(): Promise<void> {
 
 export async function apiRedownload(mode: BackendMode, id: string): Promise<void> {
   if (mode === "local-server") {
-    await fetch(`${LOCAL_ENGINE_URL}/api/downloads/${encodeURIComponent(id)}/redownload`, {
+    const res = await fetch(`${LOCAL_ENGINE_URL}/api/downloads/${encodeURIComponent(id)}/redownload`, {
       method: "POST",
     });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: "Re-download failed" }));
+      throw new Error(err.error || "Re-download failed");
+    }
   } else if (mode === "tauri") {
-    await invoke("resume_download", { id });
+    await invoke("redownload_item", { id });
   }
 }
 

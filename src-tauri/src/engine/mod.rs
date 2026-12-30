@@ -912,6 +912,28 @@ async fn run_single_stream(
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_string());
+
+    // Refuse to save an HTML webpage as a binary/video/audio/image file.
+    if let Some(ref ct) = content_type {
+        let ct_low = ct.to_ascii_lowercase();
+        let is_html = ct_low.contains("text/html") || ct_low.contains("application/xhtml");
+        if is_html {
+            let ext = final_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let html_ok = matches!(ext.as_str(), "html" | "htm" | "xhtml" | "txt" | "mht" | "mhtml" | "");
+            if !html_ok {
+                return Err((
+                    "HTML_RESPONSE".to_string(),
+                    "This link returned a webpage instead of the file/video. Check if it requires sign-in or try again.".to_string(),
+                    false,
+                ));
+            }
+        }
+    }
+
     let accepts_ranges = headers
         .get(ACCEPT_RANGES)
         .and_then(|v| v.to_str().ok())

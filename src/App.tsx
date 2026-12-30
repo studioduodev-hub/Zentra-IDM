@@ -174,6 +174,7 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [detailId, setDetailId] = useState<string | null>(null);
+  const [detailsModalItemId, setDetailsModalItemId] = useState<string | null>(null);
   const [propertiesItemId, setPropertiesItemId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
     item: DownloadItem;
@@ -282,14 +283,16 @@ export default function App() {
         setSettingsOpen((prev) => !prev);
       } else if (e.key === "F2" && detailId) {
         e.preventDefault();
+        setDetailsModalItemId(null);
         setPropertiesItemId(detailId);
-      } else if (e.key === "Escape" && propertiesItemId) {
+      } else if (e.key === "Escape" && (propertiesItemId || detailsModalItemId)) {
         setPropertiesItemId(null);
+        setDetailsModalItemId(null);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [settings.sidebarOpen, detailId, propertiesItemId]);
+  }, [settings.sidebarOpen, detailId, propertiesItemId, detailsModalItemId]);
 
   // Connect to REAL backend: Tauri 2 Rust engine OR local real Node.js engine (127.0.0.1:49322)
   useEffect(() => {
@@ -303,7 +306,7 @@ export default function App() {
 
       setBackendMode(detected.mode);
       if (detected.mode === "none" || !detected.platform) {
-        setPlatformLabel("Engine offline · Run START-ZENTRA.bat");
+        setPlatformLabel("Engine offline · Open Zentra app");
         setDownloads([]);
         try {
           const saved = window.localStorage.getItem("zentra_settings_v2");
@@ -722,7 +725,7 @@ export default function App() {
     notify(
       "failed",
       "Engine offline",
-      `Run START-ZENTRA.bat first to download ${options.editedFilename}.`
+      `Open the Zentra app first to download ${options.editedFilename}.`
     );
   };
 
@@ -763,7 +766,7 @@ export default function App() {
     notify(
       "failed",
       "Engine offline",
-      "Run START-ZENTRA.bat first so Zentra can start real downloads."
+      "Open the Zentra app first so Zentra can start real downloads."
     );
   };
 
@@ -919,26 +922,33 @@ export default function App() {
     const removedNames = downloads
       .filter((d) => ids.includes(d.id))
       .map((d) => d.safeFilename);
+    const removedIds = new Set<string>();
     if (backendMode !== "none") {
       for (const id of ids) {
-        await apiRemoveDownload(backendMode, id, deleteFiles).catch((err) =>
-          showToast(`Remove error: ${String(err)}`)
-        );
+        try {
+          await apiRemoveDownload(backendMode, id, deleteFiles);
+          removedIds.add(id);
+        } catch (err) {
+          showToast(`Delete error: ${String(err)}`);
+        }
       }
+    } else {
+      for (const id of ids) removedIds.add(id);
     }
-    const set = new Set(ids);
+    if (removedIds.size === 0) return;
+    const set = removedIds;
     setDownloads((prev) => prev.filter((d) => !set.has(d.id)));
     setSelectedIds((prev) => {
       const next = new Set(prev);
-      for (const id of ids) next.delete(id);
+      for (const id of removedIds) next.delete(id);
       return next;
     });
     const nextFocus = detailId && set.has(detailId) ? null : detailId;
     openPanelWithActivity(
       "removed",
       deleteFiles
-        ? `Deleted ${ids.length} item(s) + files`
-        : `Removed ${ids.length} item(s)`,
+        ? `Deleted ${removedIds.size} item(s) + files`
+        : `Removed ${removedIds.size} item(s)`,
       deleteFiles
         ? "History entries and files on disk were removed."
         : "History records were deleted. Completed files remain untouched on disk.",
@@ -1098,7 +1108,7 @@ export default function App() {
 
   const handleOpenFile = async (item: DownloadItem) => {
     if (backendMode === "none") {
-      showToast("Run START-ZENTRA.bat to open files on disk.");
+      showToast("Open the Zentra app to open files on disk.");
       return;
     }
     try {
@@ -1110,7 +1120,7 @@ export default function App() {
 
   const handleRedownload = async (id: string) => {
     if (backendMode === "none") {
-      showToast("Run START-ZENTRA.bat to download again.");
+      showToast("Open the Zentra app to download again.");
       return;
     }
     try {
@@ -1375,10 +1385,15 @@ export default function App() {
 
   const handleCategoryChange = (id: string, category: DownloadCategory) => {
     setDownloads((prev) =>
-      prev.map((item) => (item.id === id ? { ...item, category } : item))
+      prev.map((item) =>
+        item.id === id ? { ...item, category, updatedAt: new Date().toISOString() } : item
+      )
     );
+    showToast(`Moved to ${CATEGORY_LABELS[category]}`);
     if (backendMode !== "none") {
-      apiPatchDownload(backendMode, id, { category }).catch(() => {});
+      apiPatchDownload(backendMode, id, { category }).catch((err) => {
+        showToast(`Could not move category: ${String(err)}`);
+      });
     }
   };
 
@@ -2449,39 +2464,42 @@ export default function App() {
         onCopyLink={handleCopyLink}
         onShowDetails={(id) => {
           setDetailId(id);
+          setPropertiesItemId(null);
+          setDetailsModalItemId(id);
+        }}
+        onShowProperties={(id) => {
+          setDetailId(id);
+          setDetailsModalItemId(null);
           setPropertiesItemId(id);
         }}
         onDelete={(id) => handleRemoveIds([id], false)}
         onDeleteWithFiles={(id) => handleRemoveIds([id], true)}
       />
 
-      {/* On-demand Properties / Details modal (opened via right-click Details/Properties or F2) */}
+      {/* Separate Windows-style Properties modal (F2 / right-click Properties...) */}
       {(() => {
         const propItem = propertiesItemId
           ? downloads.find((d) => d.id === propertiesItemId) ?? null
           : null;
         if (!propItem) return null;
-        const propPct =
-          propItem.status === "completed"
-            ? 100
-            : getProgressPercent(propItem.downloadedBytes, propItem.totalBytes);
+        const extLabel = (propItem.safeFilename.split(".").pop() || "FILE").toUpperCase();
         return (
           <div
             className="anim-backdrop fixed inset-0 z-[82] flex items-center justify-center p-4"
             role="dialog"
             aria-modal="true"
-            aria-label="Download details and properties"
+            aria-label="File properties"
             onMouseDown={(e) => {
               if (e.target === e.currentTarget) setPropertiesItemId(null);
             }}
           >
-            <div className="anim-modal w-full max-w-md overflow-hidden rounded-2xl border border-line-strong bg-card shadow-modal">
+            <div className="anim-modal w-full max-w-sm overflow-hidden rounded-2xl border border-line-strong bg-card shadow-modal">
               <div className="flex items-center justify-between border-b border-line bg-sidebar px-5 py-3.5">
                 <div className="min-w-0">
                   <h2 className="truncate text-sm font-semibold text-ink">
-                    Download details
+                    Properties
                   </h2>
-                  <p className="truncate text-[11px] text-ink-3">{propItem.host}</p>
+                  <p className="truncate text-[11px] text-ink-3">File summary</p>
                 </div>
                 <button
                   type="button"
@@ -2495,48 +2513,41 @@ export default function App() {
 
               <div className="space-y-3.5 p-5 text-xs">
                 <div>
-                  <div className="mb-1 text-[11px] text-ink-3">File name</div>
+                  <div className="mb-1 text-[11px] text-ink-3">Name</div>
                   <div className="break-all rounded-lg border border-line bg-base px-3 py-2 font-medium text-ink">
                     {propItem.safeFilename}
                   </div>
                 </div>
 
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="capitalize text-ink-2">{propItem.status}</span>
-                    <span className="font-mono tabular-nums text-ink">
-                      {propPct}% · {formatBytes(propItem.downloadedBytes)} /{" "}
-                      {formatBytes(propItem.totalBytes)}
-                    </span>
-                  </div>
-                  <SegmentedProgressBar
-                    progress={propPct}
-                    status={propItem.status === "completed" ? "completed" : propItem.status === "paused" ? "paused" : "downloading"}
-                    segments={propItem.segments}
-                  />
-                </div>
-
                 <div className="grid grid-cols-2 gap-2.5">
                   <div className="rounded-lg border border-line bg-base px-3 py-2">
-                    <div className="text-[10.5px] text-ink-3">Category</div>
-                    <div className="mt-0.5 font-medium text-ink">
-                      {CATEGORY_LABELS[propItem.category]}
+                    <div className="text-[10.5px] text-ink-3">Type</div>
+                    <div className="mt-0.5 font-mono font-medium text-ink">{extLabel} file</div>
+                  </div>
+                  <div className="rounded-lg border border-line bg-base px-3 py-2">
+                    <div className="text-[10.5px] text-ink-3">Size</div>
+                    <div className="mt-0.5 font-mono font-medium tabular-nums text-ink">
+                      {formatBytes(propItem.totalBytes ?? propItem.downloadedBytes)}
                     </div>
                   </div>
                   <div className="rounded-lg border border-line bg-base px-3 py-2">
-                    <div className="text-[10.5px] text-ink-3">Resume support</div>
-                    <div className="mt-0.5 font-medium text-ink">
-                      {propItem.acceptsRanges ? "Yes (multi-chunk)" : "Single stream"}
-                    </div>
+                    <div className="text-[10.5px] text-ink-3">Status</div>
+                    <div className="mt-0.5 font-medium capitalize text-ink">{propItem.status}</div>
                   </div>
                   <div className="rounded-lg border border-line bg-base px-3 py-2">
-                    <div className="text-[10.5px] text-ink-3">Folder</div>
+                    <div className="text-[10.5px] text-ink-3">Location</div>
                     <div className="mt-0.5 truncate font-medium text-ink">
                       {formatShortLocation(propItem.category, settings.autoCategorizeSubfolders)}
                     </div>
                   </div>
                   <div className="rounded-lg border border-line bg-base px-3 py-2">
-                    <div className="text-[10.5px] text-ink-3">Updated</div>
+                    <div className="text-[10.5px] text-ink-3">Created</div>
+                    <div className="mt-0.5 font-medium text-ink">
+                      {formatDateLabel(propItem.createdAt)}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-line bg-base px-3 py-2">
+                    <div className="text-[10.5px] text-ink-3">Modified</div>
                     <div className="mt-0.5 font-medium text-ink">
                       {formatDateLabel(propItem.updatedAt)}
                     </div>
@@ -2544,28 +2555,26 @@ export default function App() {
                 </div>
 
                 <div>
-                  <div className="mb-1 text-[11px] text-ink-3">Source URL</div>
-                  <div className="flex items-center gap-2 rounded-lg border border-line bg-base px-3 py-2">
-                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-2">
-                      {propItem.url}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyLink(propItem.url)}
-                      className="shrink-0 rounded-md border border-line-strong bg-card px-2 py-0.5 text-[10.5px] font-medium text-ink hover:bg-raised"
-                    >
-                      Copy
-                    </button>
-                  </div>
+                  <label htmlFor="prop-category" className="mb-1 block text-[11px] text-ink-3">
+                    Category
+                  </label>
+                  <select
+                    id="prop-category"
+                    value={propItem.category}
+                    onChange={(e) =>
+                      handleCategoryChange(propItem.id, e.target.value as DownloadCategory)
+                    }
+                    className="h-9 w-full rounded-lg border border-line-strong bg-base px-3 text-xs font-medium text-ink focus:border-accent focus:outline-none"
+                  >
+                    {(Object.keys(CATEGORY_LABELS) as DownloadCategory[]).map((cat) => (
+                      <option key={cat} value={cat}>
+                        {CATEGORY_LABELS[cat]}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
-                {propItem.errorMessage && (
-                  <div className="rounded-lg border border-semantic-warn/30 bg-semantic-warn-muted px-3 py-2 text-[11.5px] text-ink-2">
-                    {propItem.errorMessage}
-                  </div>
-                )}
-
-                <div className="flex items-center justify-end gap-2 border-t border-line pt-3">
+                <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line pt-3">
                   <button
                     type="button"
                     onClick={() => void handleOpenFolder(propItem.destination)}
@@ -2573,12 +2582,163 @@ export default function App() {
                   >
                     Show in folder
                   </button>
-                  {propItem.status !== "completed" && propItem.status !== "downloading" && (
+                  {propItem.status === "completed" && (
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenFile(propItem)}
+                      className="h-8 rounded-lg bg-accent px-3.5 font-medium text-accent-fg hover:bg-accent-hover"
+                    >
+                      Open
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setPropertiesItemId(null)}
+                    className="h-8 rounded-lg border border-line-strong bg-card px-3 font-medium text-ink-2 hover:bg-raised"
+                  >
+                    Close
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {/* Separate technical Details modal (right-click Details) */}
+      {(() => {
+        const detItem = detailsModalItemId
+          ? downloads.find((d) => d.id === detailsModalItemId) ?? null
+          : null;
+        if (!detItem) return null;
+        const detPct =
+          detItem.status === "completed"
+            ? 100
+            : getProgressPercent(detItem.downloadedBytes, detItem.totalBytes);
+        const engineLabel =
+          detItem.tempPath?.endsWith(".zentra.part")
+            ? detItem.acceptsRanges
+              ? "HTTP Multi-chunk"
+              : "HTTP Single-stream"
+            : "Media Engine (yt-dlp)";
+        return (
+          <div
+            className="anim-backdrop fixed inset-0 z-[82] flex items-center justify-center p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Download transfer details"
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) setDetailsModalItemId(null);
+            }}
+          >
+            <div className="anim-modal w-full max-w-md overflow-hidden rounded-2xl border border-line-strong bg-card shadow-modal">
+              <div className="flex items-center justify-between border-b border-line bg-sidebar px-5 py-3.5">
+                <div className="min-w-0">
+                  <h2 className="truncate text-sm font-semibold text-ink">
+                    Transfer details
+                  </h2>
+                  <p className="truncate text-[11px] text-ink-3">{detItem.host}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setDetailsModalItemId(null)}
+                  aria-label="Close details"
+                  className="rounded-lg p-1.5 text-ink-3 transition-colors hover:bg-raised hover:text-ink"
+                >
+                  <X className="h-4 w-4" strokeWidth={1.6} />
+                </button>
+              </div>
+
+              <div className="space-y-3.5 p-5 text-xs">
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="capitalize text-ink-2">{detItem.status}</span>
+                    <span className="font-mono tabular-nums text-ink">
+                      {detPct}% · {formatBytes(detItem.downloadedBytes)} /{" "}
+                      {formatBytes(detItem.totalBytes)}
+                    </span>
+                  </div>
+                  <SegmentedProgressBar
+                    progress={detPct}
+                    status={detItem.status === "completed" ? "completed" : detItem.status === "paused" ? "paused" : "downloading"}
+                    segments={detItem.segments}
+                  />
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  <div className="rounded-lg border border-line bg-base px-3 py-2">
+                    <div className="text-[10.5px] text-ink-3">Engine</div>
+                    <div className="mt-0.5 font-medium text-ink">{engineLabel}</div>
+                  </div>
+                  <div className="rounded-lg border border-line bg-base px-3 py-2">
+                    <div className="text-[10.5px] text-ink-3">Resume support</div>
+                    <div className="mt-0.5 font-medium text-ink">
+                      {detItem.acceptsRanges ? "Yes (Byte ranges)" : "No / Auto"}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-line bg-base px-3 py-2">
+                    <div className="text-[10.5px] text-ink-3">Speed</div>
+                    <div className="mt-0.5 font-mono font-medium tabular-nums text-ink">
+                      {detItem.speedBytesPerSec > 0
+                        ? `${formatBytes(detItem.speedBytesPerSec)}/s`
+                        : "—"}
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-line bg-base px-3 py-2">
+                    <div className="text-[10.5px] text-ink-3">Chunks</div>
+                    <div className="mt-0.5 font-mono font-medium tabular-nums text-ink">
+                      {detItem.segments?.length || 1}
+                    </div>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-1 text-[11px] text-ink-3">Download ID</div>
+                  <div className="truncate rounded-lg border border-line bg-base px-3 py-1.5 font-mono text-[11px] text-ink-2">
+                    {detItem.id}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="mb-1 text-[11px] text-ink-3">Source URL</div>
+                  <div className="flex items-center gap-2 rounded-lg border border-line bg-base px-3 py-2">
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-2">
+                      {detItem.url}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyLink(detItem.url)}
+                      className="shrink-0 rounded-md border border-line-strong bg-card px-2 py-0.5 text-[10.5px] font-medium text-ink hover:bg-raised"
+                    >
+                      Copy
+                    </button>
+                  </div>
+                </div>
+
+                {detItem.errorMessage && (
+                  <div className="rounded-lg border border-semantic-warn/30 bg-semantic-warn-muted px-3 py-2 text-[11.5px] text-ink-2">
+                    {detItem.errorCode ? `[${detItem.errorCode}] ` : ""}
+                    {detItem.errorMessage}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-end gap-2 border-t border-line pt-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleRedownload(detItem.id);
+                      setDetailsModalItemId(null);
+                    }}
+                    className="h-8 rounded-lg border border-line-strong bg-base px-3 font-medium text-ink hover:bg-raised"
+                  >
+                    Download again
+                  </button>
+                  {detItem.status !== "completed" && detItem.status !== "downloading" && (
                     <button
                       type="button"
                       onClick={() => {
-                        void resumeIds([propItem.id]);
-                        setPropertiesItemId(null);
+                        void resumeIds([detItem.id]);
+                        setDetailsModalItemId(null);
                       }}
                       className="h-8 rounded-lg bg-accent px-3.5 font-medium text-accent-fg hover:bg-accent-hover"
                     >
@@ -2587,7 +2747,7 @@ export default function App() {
                   )}
                   <button
                     type="button"
-                    onClick={() => setPropertiesItemId(null)}
+                    onClick={() => setDetailsModalItemId(null)}
                     className="h-8 rounded-lg border border-line-strong bg-card px-3 font-medium text-ink-2 hover:bg-raised"
                   >
                     Close

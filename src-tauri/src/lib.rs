@@ -358,6 +358,26 @@ pub async fn queue_direct_download_internal(
     app: &AppHandle,
     request: StartDownloadRequest,
 ) -> Result<DownloadRecord, String> {
+    // Never run raw HTTP GET on known video/media page URLs (saves HTML instead of MP4).
+    if media::is_media_page_url(&request.url) && request.scheduled_at.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return queue_media_download_internal(
+            app,
+            StartMediaDownloadRequest {
+                url: request.url,
+                filename: request.filename,
+                folder: request.folder,
+                category: if request.category.trim().is_empty() {
+                    "videos".to_string()
+                } else {
+                    request.category
+                },
+                smart_sort: request.smart_sort,
+                format_id: None,
+            },
+        )
+        .await;
+    }
+
     let state = app.state::<AppState>();
     let parsed = security::validate_http_url(&request.url).map_err(|e| e.to_string())?;
     let host = parsed.host_str().unwrap_or("unknown").to_string();
@@ -502,9 +522,72 @@ async fn resume_download(
     if rec.status == "completed" {
         return Ok(());
     }
+    if media::is_media_page_url(&rec.url) {
+        let _ = state.db.update_status(&rec.id, "queued", None, None);
+        engine::emit_updated(&app, &state.db, &rec.id);
+        let db = state.db.clone();
+        let app_clone = app.clone();
+        let rec_clone = rec.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err((code, msg)) =
+                media::run_ytdlp_download(&app_clone, &db, &rec_clone, None).await
+            {
+                let _ = db.update_status(&rec_clone.id, "failed", Some(&code), Some(&msg));
+                db.log_event(Some(&rec_clone.id), "failed", &msg);
+                engine::emit_updated(&app_clone, &db, &rec_clone.id);
+            }
+        });
+        return Ok(());
+    }
     state
         .engine
         .spawn_download(app, state.db.clone(), rec, true)
+        .await
+}
+
+#[tauri::command]
+async fn redownload_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    let mut rec = state
+        .db
+        .get_download(&id)?
+        .ok_or_else(|| "Download record not found.".to_string())?;
+    let _ = state.engine.send_control(&id, ControlSignal::Cancel).await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = delete_download_files_from_disk(&rec).await;
+    let _ = state.db.clear_segments(&id);
+    rec.status = "queued".to_string();
+    rec.downloaded_bytes = 0;
+    rec.speed_bytes_per_sec = 0;
+    rec.error_code = None;
+    rec.error_message = None;
+    let _ = state.db.update_progress(&id, 0, rec.total_bytes, "queued");
+    let _ = state.db.update_status(&id, "queued", None, None);
+    state.db.log_event(Some(&id), "added", "Re-download started by user.");
+    engine::emit_updated(&app, &state.db, &id);
+
+    if media::is_media_page_url(&rec.url) {
+        let db = state.db.clone();
+        let app_clone = app.clone();
+        let rec_clone = rec.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err((code, msg)) =
+                media::run_ytdlp_download(&app_clone, &db, &rec_clone, None).await
+            {
+                let _ = db.update_status(&rec_clone.id, "failed", Some(&code), Some(&msg));
+                db.log_event(Some(&rec_clone.id), "failed", &msg);
+                engine::emit_updated(&app_clone, &db, &rec_clone.id);
+            }
+        });
+        return Ok(());
+    }
+
+    state
+        .engine
+        .spawn_download(app, state.db.clone(), rec, false)
         .await
 }
 
@@ -537,6 +620,90 @@ async fn pause_all_downloads(state: State<'_, AppState>) -> Result<usize, String
     Ok(state.engine.pause_all().await)
 }
 
+async fn remove_file_with_retry(path: &PathBuf) -> Result<bool, String> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let mut last_err = String::new();
+    for attempt in 0..4 {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => return Ok(true),
+            Err(err) => {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    return Ok(false);
+                }
+                last_err = err.to_string();
+                if attempt < 3 {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Removes the downloaded file, its `.part` file, and any sibling yt-dlp/segment
+/// leftovers (`<stem>.f*.part`, `<stem>.seg*.part`, `<stem>.ytdl`, `<stem>.temp.*`).
+async fn delete_download_files_from_disk(rec: &DownloadRecord) -> Result<(), String> {
+    let dest = PathBuf::from(&rec.destination);
+    let mut errors: Vec<String> = Vec::new();
+
+    if let Err(err) = remove_file_with_retry(&dest).await {
+        errors.push(format!(
+            "Could not delete file (close it if open in Media Player): {err}"
+        ));
+    }
+
+    let part = PathBuf::from(&rec.temp_path);
+    if part != dest {
+        let _ = remove_file_with_retry(&part).await;
+    }
+
+    // Clean up yt-dlp DASH fragments and segmented .part files with the same stem.
+    if let (Some(parent), Some(stem)) = (
+        dest.parent(),
+        dest.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()),
+    ) {
+        let fname = dest
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let dot_stem = format!("{stem}.");
+        let dot_fname = format!("{fname}.");
+        if let Ok(mut entries) = tokio::fs::read_dir(parent).await {
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let p = entry.path();
+                if !p.is_file() || p == dest {
+                    continue;
+                }
+                let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let is_temp_ext = name.ends_with(".part")
+                    || name.ends_with(".ytdl")
+                    || name.contains(".temp.");
+                if !is_temp_ext {
+                    continue;
+                }
+                let is_sibling = name.starts_with(&dot_fname)
+                    || (name.starts_with(&dot_stem)
+                        && (name.contains(".f")
+                            || name.contains(".seg")
+                            || name.ends_with(".part")
+                            || name.ends_with(".ytdl")));
+                if is_sibling {
+                    let _ = remove_file_with_retry(&p).await;
+                }
+            }
+        }
+    }
+
+    if let Some(first) = errors.into_iter().next() {
+        return Err(first);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 async fn trash_download(
     app: AppHandle,
@@ -548,14 +715,7 @@ async fn trash_download(
     let _ = state.engine.send_control(&id, ControlSignal::Cancel).await;
     if delete_file.unwrap_or(false) {
         if let Some(rec) = rec_opt {
-            let dest = PathBuf::from(&rec.destination);
-            if dest.is_file() {
-                let _ = tokio::fs::remove_file(&dest).await;
-            }
-            let part = PathBuf::from(&rec.temp_path);
-            if part.is_file() {
-                let _ = tokio::fs::remove_file(&part).await;
-            }
+            delete_download_files_from_disk(&rec).await?;
         }
     }
     state.db.soft_delete_download(&id)?;
@@ -578,14 +738,7 @@ async fn empty_trash(
     if delete_files.unwrap_or(false) {
         if let Ok(items) = state.db.list_trashed_records() {
             for rec in items {
-                let dest = PathBuf::from(&rec.destination);
-                if dest.is_file() {
-                    let _ = tokio::fs::remove_file(&dest).await;
-                }
-                let part = PathBuf::from(&rec.temp_path);
-                if part.is_file() {
-                    let _ = tokio::fs::remove_file(&part).await;
-                }
+                let _ = delete_download_files_from_disk(&rec).await;
             }
         }
     }
@@ -602,14 +755,7 @@ async fn remove_download(
     let _ = state.engine.send_control(&id, ControlSignal::Cancel).await;
     if delete_file.unwrap_or(false) {
         if let Some(rec) = rec_opt {
-            let dest = PathBuf::from(&rec.destination);
-            if dest.is_file() {
-                let _ = tokio::fs::remove_file(&dest).await;
-            }
-            let part = PathBuf::from(&rec.temp_path);
-            if part.is_file() {
-                let _ = tokio::fs::remove_file(&part).await;
-            }
+            delete_download_files_from_disk(&rec).await?;
         }
     }
     state.db.delete_download(&id)
@@ -1186,10 +1332,25 @@ pub fn run() {
                             let _ = state.db.update_status(&rec.id, "queued", None, None);
                             state.db.log_event(Some(&rec.id), "scheduled", "Scheduled start time reached.");
                             engine::emit_updated(&sched_handle, &state.db, &rec.id);
-                            let _ = state
-                                .engine
-                                .spawn_download(sched_handle.clone(), state.db.clone(), rec, false)
-                                .await;
+                            if media::is_media_page_url(&rec.url) {
+                                let db = state.db.clone();
+                                let app_clone = sched_handle.clone();
+                                let rec_clone = rec.clone();
+                                tauri::async_runtime::spawn(async move {
+                                    if let Err((code, msg)) =
+                                        media::run_ytdlp_download(&app_clone, &db, &rec_clone, None).await
+                                    {
+                                        let _ = db.update_status(&rec_clone.id, "failed", Some(&code), Some(&msg));
+                                        db.log_event(Some(&rec_clone.id), "failed", &msg);
+                                        engine::emit_updated(&app_clone, &db, &rec_clone.id);
+                                    }
+                                });
+                            } else {
+                                let _ = state
+                                    .engine
+                                    .spawn_download(sched_handle.clone(), state.db.clone(), rec, false)
+                                    .await;
+                            }
                         }
                     }
                 }
@@ -1228,6 +1389,7 @@ pub fn run() {
             start_download,
             pause_download,
             resume_download,
+            redownload_item,
             cancel_download,
             pause_all_downloads,
             remove_download,

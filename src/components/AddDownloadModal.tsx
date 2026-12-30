@@ -457,7 +457,7 @@ export const AddDownloadModal: React.FC<AddDownloadModalProps> = ({
               <div>
                 <div className="font-medium">Zentra Engine is offline</div>
                 <div className="mt-0.5 text-ink-2">
-                  Run <span className="font-mono font-medium">START-ZENTRA.bat</span> to enable real downloads.
+                  Open the <span className="font-medium">Zentra</span> app to enable real downloads.
                 </div>
               </div>
             </div>

@@ -136,6 +136,55 @@ fn tool_is_available(tool: &str, version_arg: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Returns true for known media page URLs (YouTube, Instagram, TikTok, etc.)
+/// that must be downloaded via `yt-dlp` instead of raw HTTP GET.
+pub fn is_media_page_url(raw_url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw_url.trim()) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    let h = host.trim_start_matches("www.");
+    matches!(
+        h,
+        "youtu.be"
+            | "youtube.com"
+            | "m.youtube.com"
+            | "music.youtube.com"
+            | "vimeo.com"
+            | "dailymotion.com"
+            | "tiktok.com"
+            | "instagram.com"
+            | "facebook.com"
+            | "fb.watch"
+            | "fb.com"
+            | "twitter.com"
+            | "x.com"
+            | "soundcloud.com"
+            | "reddit.com"
+            | "redd.it"
+            | "v.redd.it"
+            | "twitch.tv"
+            | "clips.twitch.tv"
+            | "bilibili.com"
+            | "rumble.com"
+            | "threads.net"
+            | "bandcamp.com"
+            | "mixcloud.com"
+            | "kick.com"
+            | "streamable.com"
+    ) || h.ends_with(".youtube.com")
+        || h.ends_with(".instagram.com")
+        || h.ends_with(".tiktok.com")
+        || h.ends_with(".facebook.com")
+        || h.ends_with(".twitter.com")
+        || h.ends_with(".x.com")
+        || h.ends_with(".reddit.com")
+        || h.ends_with(".vimeo.com")
+        || h.ends_with(".twitch.tv")
+}
+
 /// Checks whether `yt-dlp` and `ffmpeg` are available on the user's PC.
 pub fn check_media_tools() -> MediaToolsStatus {
     let ytdlp_version = tool_is_available("yt-dlp", "--version");
@@ -492,6 +541,12 @@ pub async fn run_ytdlp_download(
         .arg("--newline")
         .arg("--no-warnings")
         .arg("--no-mtime")
+        .arg("--socket-timeout")
+        .arg("20")
+        .arg("--retries")
+        .arg("3")
+        .arg("--fragment-retries")
+        .arg("3")
         .arg("--progress-template")
         .arg("download:ZENTRA|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s|%(progress.speed)s")
         .arg("-o")
@@ -515,6 +570,9 @@ pub async fn run_ytdlp_download(
     } else {
         if has_ffmpeg {
             cmd.args(["--merge-output-format", "mp4"]);
+            // Always prefer highest resolution & FPS first, and break codec ties
+            // in favor of H.264/AAC so built-in Windows Media Player plays it cleanly.
+            cmd.args(["-S", "res,fps,vcodec:h264,acodec:aac"]);
             if let Some(fmt) = format_id.filter(|s| !s.trim().is_empty()) {
                 cmd.arg("-f").arg(fmt);
             } else {
