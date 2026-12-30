@@ -2258,15 +2258,15 @@ export default function App() {
                               missingFileIds.has(item.id) ? (
                                 <div
                                   className="space-y-1.5"
-                                  title="Downloaded earlier, but this file is missing from disk (deleted or moved). Click Again to re-download."
+                                  title="Downloaded earlier, but this file is missing from disk (deleted or moved). Click Again to download a fresh copy."
                                 >
-                                  <div className="flex items-center justify-between gap-2 text-xs">
-                                    <span className="inline-flex items-center gap-1.5 font-medium text-semantic-warn">
+                                  <div className="flex items-center justify-between gap-2 whitespace-nowrap text-xs">
+                                    <span className="inline-flex items-center gap-1.5 whitespace-nowrap font-medium text-semantic-warn">
                                       <AlertTriangle
                                         className="h-3.5 w-3.5 shrink-0"
                                         strokeWidth={1.8}
                                       />
-                                      Downloaded · Missing
+                                      File missing
                                     </span>
                                     <button
                                       type="button"
@@ -2274,15 +2274,14 @@ export default function App() {
                                         e.stopPropagation();
                                         void handleRedownload(item.id);
                                       }}
-                                      className="rounded border border-semantic-warn/30 bg-semantic-warn-muted px-1.5 py-0.5 font-mono text-[10px] font-medium text-semantic-warn transition-colors hover:bg-semantic-warn hover:text-white"
+                                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-semantic-warn/35 bg-semantic-warn-muted px-2 py-0.5 text-[10.5px] font-medium text-semantic-warn transition-colors hover:bg-semantic-warn hover:text-white"
                                       title="Download a fresh copy"
                                     >
+                                      <RotateCcw className="h-2.5 w-2.5" strokeWidth={2} />
                                       Again
                                     </button>
                                   </div>
-                                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-semantic-warn-muted">
-                                    <div className="h-full w-full bg-semantic-warn/55" />
-                                  </div>
+                                  <div className="h-1.5 w-full rounded-full border border-dashed border-semantic-warn/45 bg-semantic-warn-muted/60" />
                                 </div>
                               ) : (
                                 <div className="space-y-1.5">
