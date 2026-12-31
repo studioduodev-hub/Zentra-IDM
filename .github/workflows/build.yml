@@ -42,21 +42,31 @@ jobs:
           node --check server/zentra-mcp.mjs
           node --check extensions/chromium/background.js
           node --check extensions/chromium/youtube-overlay.js
+          node --check extensions/chromium/social-overlay.js
           node --check extensions/chromium/popup.js
-          node -e "const m = JSON.parse(require('fs').readFileSync('extensions/chromium/manifest.json','utf8')); console.log('Manifest v' + m.version + ' OK');"
+          node -e "const m = JSON.parse(require('fs').readFileSync('extensions/chromium/manifest.json','utf8')); console.log('Chrome/Edge Manifest v' + m.version + ' OK');"
 
-      - name: Zip Chromium/Edge extension
+      - name: Prepare clean Chrome/Edge & Firefox extensions (no double-zip!)
         run: |
-          VERSION=$(node -p "require('./extensions/chromium/manifest.json').version")
-          mkdir -p release
-          cd extensions/chromium && zip -r "../../release/zentra-extension-v${VERSION}.zip" .
-          ls -lh "../../release/zentra-extension-v${VERSION}.zip"
+          rm -rf release/chrome-edge release/firefox
+          mkdir -p release/chrome-edge release/firefox
+          cp -r extensions/chromium/* release/chrome-edge/
+          cp -r extensions/chromium/* release/firefox/
+          node -e "const fs=require('fs');const p='release/firefox/manifest.json';const m=JSON.parse(fs.readFileSync(p,'utf8'));m.background={scripts:['background.js']};m.browser_specific_settings={gecko:{id:'zentra-bridge@duodev.studio',strict_min_version:'121.0'}};fs.writeFileSync(p,JSON.stringify(m,null,2)+'\n');console.log('Firefox Manifest v'+m.version+' OK');"
+          ls -la release/chrome-edge release/firefox
 
-      - name: Upload extension artifact
+      - name: Upload Chrome / Edge / Brave extension (single unzip -> manifest.json)
         uses: actions/upload-artifact@v4
         with:
-          name: zentra-extension
-          path: release/zentra-extension-v*.zip
+          name: zentra-extension-chrome-edge
+          path: release/chrome-edge
+          if-no-files-found: error
+
+      - name: Upload Firefox extension (single unzip -> manifest.json)
+        uses: actions/upload-artifact@v4
+        with:
+          name: zentra-extension-firefox
+          path: release/firefox
           if-no-files-found: error
 
   verify-frontend-and-rust:
@@ -240,11 +250,16 @@ jobs:
           releaseDraft: true
           prerelease: true
 
-      - name: Upload installer artifacts
+      - name: Upload Ubuntu / Debian installer (.deb — recommended, no FUSE needed)
         uses: actions/upload-artifact@v4
         with:
-          name: zentra-linux-x64
-          path: |
-            src-tauri/target/release/bundle/appimage/*.AppImage
-            src-tauri/target/release/bundle/deb/*.deb
+          name: zentra-ubuntu-debian-deb
+          path: src-tauri/target/release/bundle/deb/*.deb
+          if-no-files-found: warn
+
+      - name: Upload Linux AppImage (.AppImage)
+        uses: actions/upload-artifact@v4
+        with:
+          name: zentra-linux-appimage
+          path: src-tauri/target/release/bundle/appimage/*.AppImage
           if-no-files-found: warn
