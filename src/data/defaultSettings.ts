@@ -26,7 +26,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   notificationDurationSec: 4,
   autoOpenFolderOnComplete: false,
   startWithSystem: true,
-  showSplashOnStartup: true,
   autoDefenderScan: false,
   clipboardMonitoring: false,
   browserIntegrationEnabled: true,

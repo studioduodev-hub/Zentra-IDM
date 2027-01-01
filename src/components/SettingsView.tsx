@@ -441,12 +441,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       onChange={(v) => applyUpdate({ startWithSystem: v })}
                     />
                     <SwitchRow
-                      title="Show splash screen on startup"
-                      description="Shows the frameless Zentra IDM boot card on manual launch (always skipped when starting silently in tray)."
-                      checked={settings.showSplashOnStartup}
-                      onChange={(v) => applyUpdate({ showSplashOnStartup: v })}
-                    />
-                    <SwitchRow
                       title="Confirm before deleting history"
                       description="Ask for confirmation before removing entries from the download list."
                       checked={settings.confirmBeforeDelete}
@@ -995,7 +989,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <div className="flex items-center gap-2">
                       <h2 className="text-lg font-medium text-ink">About Zentra</h2>
                       <span className="inline-flex items-center gap-1 rounded-full border border-accent-line bg-accent-muted px-2 py-0.5 font-mono text-[10.5px] font-semibold text-accent-ink">
-                        v0.3.0 Beta · Free
+                        v0.3.0 · Free
                       </span>
                     </div>
                     <p className="mt-1 text-xs text-ink-3">
@@ -1055,7 +1049,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       </div>
                     ) : (
                       <span>
-                        You&apos;re up to date on <strong>v{updateResult.currentVersion} Beta</strong>.
+                        You&apos;re up to date on <strong>v{updateResult.currentVersion}</strong>.
                         {updateResult.notes ? ` — ${updateResult.notes}` : ""}
                       </span>
                     )}
@@ -1069,7 +1063,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                   <div className="flex items-center justify-between px-4 py-3">
                     <span className="text-ink-2">Version</span>
-                    <span className="font-mono tabular-nums text-ink">0.3.0 Beta (Free)</span>
+                    <span className="font-mono tabular-nums text-ink">0.3.0 (Free)</span>
                   </div>
                   <div className="flex items-center justify-between px-4 py-3">
                     <span className="text-ink-2">License</span>
@@ -1081,11 +1075,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
 
-                {/* Early Access note */}
+                {/* Open Source note */}
                 <div className="rounded-xl border border-line bg-sidebar px-4 py-3 text-xs leading-relaxed text-ink-2">
-                  <strong className="text-ink">Early Access (Free v1 Beta):</strong> Core downloading,
-                  browser extension, and local MCP stay free and open source under MIT. Optional
-                  future Pro / v2 tools may be offered separately later.
+                  <strong className="text-ink">Open Source (Free):</strong> Core downloading,
+                  browser extension, and local MCP are free and open source under MIT.
                 </div>
 
                 {/* Community Links */}

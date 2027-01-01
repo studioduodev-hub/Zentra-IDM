@@ -240,7 +240,7 @@ export function isPermissionBlockedError(
   errorCode?: string | null,
   errorMessage?: string | null
 ): boolean {
-  if (errorCode === "SITE_BLOCKED") return true;
+  if (errorCode === "SITE_BLOCKED" || errorCode === "PERMISSION_DENIED") return true;
   const msg = String(errorMessage || "").toLowerCase();
   if (!msg) return false;
   return (
@@ -248,7 +248,11 @@ export function isPermissionBlockedError(
     msg.includes("sign in") ||
     msg.includes("verification") ||
     msg.includes("not a bot") ||
+    msg.includes("captcha") ||
     msg.includes("permission") ||
+    msg.includes("access denied") ||
+    msg.includes("forbidden") ||
+    msg.includes("http 403") ||
     msg.includes("unavailable") ||
     msg.includes("private") ||
     msg.includes("restricted") ||

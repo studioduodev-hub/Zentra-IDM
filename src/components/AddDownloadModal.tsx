@@ -128,18 +128,29 @@ function formatFriendlyError(raw?: string | null, isMedia = false): string {
   if (s.includes("not available in your country") || s.includes("blocked it")) {
     return "Can't download — this item is restricted in your region.";
   }
-  if (s.includes("timed out") || s.includes("timeout") || s.includes("429") || s.includes("503")) {
-    return "Can't reach this link right now. Please try again shortly.";
+  if (s.includes("yt-dlp isn't installed") || s.includes("not installed")) {
+    return String(raw);
   }
-  if (s.includes("http 401") || s.includes("http 403")) {
-    return "This site blocked direct access. Right-click the image/file and copy its direct address.";
+  if (s.includes("permission denied") || s.includes("access is denied")) {
+    return "Permission denied saving to this folder. Choose a writable folder (like Downloads).";
+  }
+  if (s.includes("yt-dlp may be outdated") || s.includes("could not extract")) {
+    return String(raw);
+  }
+  if (s.includes("http 401") || s.includes("http 403") || s.includes("forbidden")) {
+    return isMedia
+      ? "Access denied (HTTP 403) — the site blocked this video stream. Try updating yt-dlp or picking another quality."
+      : "This site blocked direct access. Right-click the image/file and copy its direct address.";
   }
   if (s.includes("http 404")) {
     return "This file or page wasn't found (404). Please check the URL.";
   }
+  if (s.includes("timed out") || s.includes("timeout") || s.includes("429") || s.includes("503")) {
+    return "Can't reach this link right now (timeout / rate limit). Please wait a moment.";
+  }
   if (s.includes("yt-dlp") || s.includes("error:") || s.includes("http")) {
     return isMedia
-      ? "Can't download this video. Please check the URL or try another link."
+      ? String(raw)
       : "Can't download this link directly. Try copying the direct file or image address.";
   }
   return String(raw);

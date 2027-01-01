@@ -17,8 +17,7 @@ use sysinfo::{Disks, System};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
-    window::Color,
-    AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder, WindowEvent,
+    AppHandle, Manager, State, WindowEvent,
 };
 use uuid::Uuid;
 
@@ -89,18 +88,6 @@ fn is_newer_semver(current: &str, latest: &str) -> bool {
         }
     }
     false
-}
-
-#[tauri::command]
-fn close_splash_and_show_main(app: AppHandle) {
-    if let Some(main) = app.get_webview_window("main") {
-        let _ = main.unminimize();
-        let _ = main.show();
-        let _ = main.set_focus();
-    }
-    if let Some(splash) = app.get_webview_window("splash") {
-        let _ = splash.destroy();
-    }
 }
 
 #[tauri::command]
@@ -179,7 +166,7 @@ async fn check_for_updates() -> UpdateCheckResult {
             latest_version: Some(current),
             update_available: false,
             release_url: fallback_url,
-            notes: Some("No public release tags published yet — you're on the latest Beta.".to_string()),
+            notes: Some("No public release tags published yet — you're on the latest version.".to_string()),
             error: None,
         };
     }
@@ -1241,6 +1228,12 @@ pub async fn queue_media_download_internal(
 ) -> Result<DownloadRecord, String> {
     let state = app.state::<AppState>();
     let parsed = security::validate_http_url(&request.url).map_err(|e| e.to_string())?;
+    if !media::ytdlp_is_installed() {
+        return Err(
+            "yt-dlp isn't installed on this PC. Install yt-dlp (and ffmpeg for HD/4K) to download YouTube and social videos."
+                .to_string(),
+        );
+    }
     let host = parsed.host_str().unwrap_or("unknown").to_string();
     let safe_name = security::sanitize_filename(&request.filename);
 
@@ -1662,10 +1655,6 @@ pub fn run() {
                 .as_ref()
                 .and_then(|v| v.get("startWithSystem").and_then(|b| b.as_bool()))
                 .unwrap_or(true);
-            let wants_splash = saved_settings_val
-                .as_ref()
-                .and_then(|v| v.get("showSplashOnStartup").and_then(|b| b.as_bool()))
-                .unwrap_or(true);
             ensure_autostart_on_launch(wants_startup);
             let engine = Arc::new(DownloadEngine::new()?);
             let mut sys = System::new();
@@ -1688,49 +1677,13 @@ pub fn run() {
 
             // Launch 100% silently in System Tray when started at OS login (`visible: false` prevents any flash).
             let is_background = std::env::args().any(|a| a == "--background");
-            if is_background {
-                if let Some(window) = app.get_webview_window("main") {
+            if let Some(window) = app.get_webview_window("main") {
+                if is_background {
                     let _ = window.hide();
-                }
-            } else if wants_splash {
-                let splash_built = WebviewWindowBuilder::new(
-                    app,
-                    "splash",
-                    WebviewUrl::App("index.html?window=splash".into()),
-                )
-                .title("Zentra IDM")
-                .inner_size(480.0, 280.0)
-                .resizable(false)
-                .decorations(false)
-                .always_on_top(true)
-                .center()
-                .focused(true)
-                .background_color(Color(13, 15, 18, 255))
-                .build();
-
-                if splash_built.is_ok() {
-                    // Safety net: ensure main window ALWAYS appears even if splash WebView stalls.
-                    let splash_handle = app.handle().clone();
-                    tauri::async_runtime::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(3800)).await;
-                        if let Some(main) = splash_handle.get_webview_window("main") {
-                            if !main.is_visible().unwrap_or(false) {
-                                let _ = main.unminimize();
-                                let _ = main.show();
-                                let _ = main.set_focus();
-                            }
-                        }
-                        if let Some(splash) = splash_handle.get_webview_window("splash") {
-                            let _ = splash.destroy();
-                        }
-                    });
-                } else if let Some(window) = app.get_webview_window("main") {
+                } else {
                     let _ = window.show();
                     let _ = window.set_focus();
                 }
-            } else if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
             }
 
             // System tray: keep Zentra running quietly in the background
@@ -1871,7 +1824,6 @@ pub fn run() {
             get_pending_done,
             clear_pending_done,
             close_done_window,
-            close_splash_and_show_main,
             open_external_url,
             check_for_updates,
             refresh_download_url,

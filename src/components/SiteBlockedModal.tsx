@@ -30,10 +30,22 @@ export const SiteBlockedModal: React.FC<SiteBlockedModalProps> = ({
 
   if (!item) return null;
 
+  const isMissingTool = item.errorCode === "MEDIA_MISSING";
+  const isFolderPerm = item.errorCode === "PERMISSION_DENIED";
+  const heading = isMissingTool
+    ? "yt-dlp required"
+    : isFolderPerm
+      ? "Folder permission denied"
+      : "Download not allowed";
   const reason =
     item.errorMessage?.replace(/^Can't download[^—–-]*[—–-]\s*/i, "").trim() ||
     "This site requires sign-in or doesn't allow direct downloads.";
   const displayReason = reason.charAt(0).toUpperCase() + reason.slice(1);
+  const bodyCopy = isMissingTool
+    ? `${displayReason} Run: winget install yt-dlp.yt-dlp (Windows), brew install yt-dlp (macOS), or sudo apt install yt-dlp (Ubuntu).`
+    : isFolderPerm
+      ? displayReason
+      : `${displayReason} Zentra can't download protected files without the site's permission.`;
 
   return (
     <div
@@ -56,10 +68,10 @@ export const SiteBlockedModal: React.FC<SiteBlockedModalProps> = ({
                 id="site-blocked-title"
                 className="text-[15px] font-medium leading-snug text-ink"
               >
-                Download not allowed
+                {heading}
               </h2>
               <p className="mt-1 text-xs leading-relaxed text-ink-2">
-                {displayReason} Zentra can't download protected files without the site's permission.
+                {bodyCopy}
               </p>
             </div>
           </div>

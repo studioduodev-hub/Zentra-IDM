@@ -263,6 +263,11 @@ pub fn is_media_page_url(raw_url: &str) -> bool {
         || h.ends_with(".twitch.tv")
 }
 
+/// Fast check for whether `yt-dlp` is available on this PC.
+pub fn ytdlp_is_installed() -> bool {
+    tool_is_available("yt-dlp", "--version").is_some()
+}
+
 /// Checks whether `yt-dlp` and `ffmpeg` are available on the user's PC.
 pub fn check_media_tools() -> MediaToolsStatus {
     let ytdlp_version = tool_is_available("yt-dlp", "--version");
@@ -276,7 +281,24 @@ pub fn check_media_tools() -> MediaToolsStatus {
     }
 }
 
-fn friendly_media_error(raw: &str) -> String {
+fn clean_error_snippet(raw: &str) -> Option<String> {
+    let line = raw
+        .lines()
+        .map(|l| l.trim())
+        .find(|l| l.starts_with("ERROR:") || l.to_lowercase().contains("error:"))
+        .or_else(|| raw.lines().map(|l| l.trim()).find(|l| !l.is_empty()))?;
+    let stripped = line
+        .trim_start_matches("ERROR:")
+        .trim_start_matches("error:")
+        .trim();
+    if stripped.is_empty() {
+        return None;
+    }
+    let clipped: String = stripped.chars().take(160).collect();
+    Some(clipped)
+}
+
+fn classify_media_error(raw: &str) -> (String, String) {
     let s = raw.to_lowercase();
     if s.contains("not a bot")
         || s.contains("sign in to confirm")
@@ -284,14 +306,20 @@ fn friendly_media_error(raw: &str) -> String {
         || s.contains("confirm you're not a bot")
         || s.contains("captcha")
     {
-        return "Can't download this video — the site asked for sign-in verification.".to_string();
+        return (
+            "SITE_BLOCKED".to_string(),
+            "Can't download this video — YouTube asked for sign-in / bot verification on this network.".to_string(),
+        );
     }
     if s.contains("private video")
         || s.contains("video unavailable")
         || s.contains("has been removed")
         || s.contains("deleted")
     {
-        return "Can't download — this video is unavailable or private.".to_string();
+        return (
+            "SITE_BLOCKED".to_string(),
+            "Can't download — this video is unavailable or private.".to_string(),
+        );
     }
     if s.contains("age")
         || s.contains("members-only")
@@ -299,15 +327,77 @@ fn friendly_media_error(raw: &str) -> String {
         || s.contains("sign in")
         || s.contains("login required")
     {
-        return "Can't download — this video requires signing in.".to_string();
+        return (
+            "SITE_BLOCKED".to_string(),
+            "Can't download — this video requires signing in.".to_string(),
+        );
     }
     if s.contains("not available in your country") || s.contains("blocked it") {
-        return "Can't download — this video is restricted in your region.".to_string();
+        return (
+            "SITE_BLOCKED".to_string(),
+            "Can't download — this video is restricted in your region.".to_string(),
+        );
     }
-    if s.contains("timed out") || s.contains("429") || s.contains("503") || s.contains("dns") {
-        return "Can't reach this link right now. Please try again shortly.".to_string();
+    if s.contains("permission denied")
+        || s.contains("access is denied")
+        || s.contains("read-only file system")
+        || s.contains("eacces")
+    {
+        return (
+            "PERMISSION_DENIED".to_string(),
+            "Permission denied saving this video. Choose a writable folder (like Downloads) and check folder permissions.".to_string(),
+        );
     }
-    "Can't download this link. Please check the URL or try another video.".to_string()
+    if s.contains("http error 403") || s.contains("forbidden") || s.contains("http error 401") {
+        return (
+            "SITE_BLOCKED".to_string(),
+            "Access denied (HTTP 403) — the site blocked this video stream. Try updating yt-dlp or picking another quality.".to_string(),
+        );
+    }
+    if s.contains("unable to extract")
+        || s.contains("nsig")
+        || s.contains("sabr")
+        || s.contains("signature")
+        || s.contains("requested format is not available")
+        || s.contains("unsupported url")
+    {
+        return (
+            "MEDIA_OUTDATED".to_string(),
+            "Could not extract video stream — yt-dlp may be outdated or this format isn't available. Update yt-dlp and try again.".to_string(),
+        );
+    }
+    if s.contains("429") || s.contains("too many requests") {
+        return (
+            "NETWORK_ERROR".to_string(),
+            "Too many requests (HTTP 429) — wait a minute before trying again.".to_string(),
+        );
+    }
+    if s.contains("timed out")
+        || s.contains("503")
+        || s.contains("dns")
+        || s.contains("failed to resolve")
+        || s.contains("connection reset")
+        || s.contains("connection refused")
+        || s.contains("network is unreachable")
+        || s.contains("ssl")
+        || s.contains("certificate")
+    {
+        return (
+            "NETWORK_ERROR".to_string(),
+            "Network error (DNS, timeout, or SSL) — check your internet connection or VPN/proxy.".to_string(),
+        );
+    }
+    if let Some(snippet) = clean_error_snippet(raw) {
+        return ("MEDIA_FAILED".to_string(), format!("Video error: {snippet}"));
+    }
+    (
+        "MEDIA_FAILED".to_string(),
+        "Can't download this video. Check the URL, internet connection, or update yt-dlp.".to_string(),
+    )
+}
+
+fn friendly_media_error(raw: &str) -> String {
+    classify_media_error(raw).1
 }
 
 /// Fetches available non-DRM formats for a validated HTTP/HTTPS URL via `yt-dlp -J`.
@@ -347,7 +437,7 @@ pub async fn fetch_media_formats(raw_url: &str) -> MediaInfoResult {
                 host,
                 duration_sec: None,
                 formats: Vec::new(),
-                error: Some("Media engine isn't available on this PC.".to_string()),
+                error: Some("yt-dlp isn't installed on this PC. Install yt-dlp (and ffmpeg for HD/4K) to detect YouTube/social videos.".to_string()),
             };
         }
     };
@@ -680,7 +770,7 @@ pub async fn run_ytdlp_download(
             registry.remove(&record.id, token).await;
             return Err((
                 "MEDIA_MISSING".to_string(),
-                "Media engine isn't available on this PC.".to_string(),
+                "yt-dlp isn't installed on this PC. Install yt-dlp (and ffmpeg for HD/4K) to download YouTube and social videos.".to_string(),
             ));
         }
     };
@@ -804,10 +894,10 @@ pub async fn run_ytdlp_download(
     };
 
     if !status.success() {
-        return Err((
-            "MEDIA_FAILED".to_string(),
-            friendly_media_error(&stderr_text),
-        ));
+        if let Some(snippet) = clean_error_snippet(&stderr_text) {
+            db.log_event(Some(&record.id), "media_stderr", &snippet);
+        }
+        return Err(classify_media_error(&stderr_text));
     }
 
     let final_size = tokio::fs::metadata(&final_path)

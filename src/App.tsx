@@ -1175,7 +1175,7 @@ export default function App() {
   const handleExportQueue = () => {
     const payload = {
       app: "zentra-idm",
-      version: "0.3.0-beta",
+      version: "0.3.0",
       exportedAt: new Date().toISOString(),
       items: downloads
         .filter((d) => !d.deletedAt)
@@ -1605,9 +1605,6 @@ export default function App() {
                 <div className="flex items-center gap-1.5">
                   <span className="truncate text-[14px] font-medium tracking-[-0.01em] text-ink">
                     Zentra
-                  </span>
-                  <span className="shrink-0 rounded-full border border-accent-line bg-accent-muted px-1.5 py-0.5 font-mono text-[9px] font-semibold text-accent-ink">
-                    BETA
                   </span>
                 </div>
                 <div className="truncate font-mono text-[9.5px] text-ink-3">
@@ -2427,13 +2424,27 @@ export default function App() {
                                 />
                               </div>
                             ) : item.status === "failed" ? (
-                              isPermissionBlockedError(item.errorCode, item.errorMessage) ? (
+                              item.errorCode === "MEDIA_MISSING" ? (
                                 <button
                                   type="button"
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     setBlockedNoticeItem(item);
                                   }}
+                                  title={item.errorMessage || "Install yt-dlp to download videos"}
+                                  className="inline-flex items-center gap-1.5 rounded-md border border-semantic-warn/35 bg-semantic-warn-muted px-2 py-0.5 text-xs text-semantic-warn transition-colors hover:bg-semantic-warn hover:text-white"
+                                >
+                                  <AlertTriangle className="h-3 w-3" strokeWidth={1.7} />
+                                  Needs yt-dlp
+                                </button>
+                              ) : isPermissionBlockedError(item.errorCode, item.errorMessage) ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setBlockedNoticeItem(item);
+                                  }}
+                                  title={item.errorMessage || "Blocked by site permissions"}
                                   className="inline-flex items-center gap-1.5 rounded-md border border-line-strong bg-raised px-2 py-0.5 text-xs text-ink-2 transition-colors hover:bg-line-strong hover:text-ink"
                                 >
                                   <Lock className="h-3 w-3 text-ink-3" strokeWidth={1.7} />
@@ -2449,10 +2460,10 @@ export default function App() {
                                         void resumeIds([item.id]);
                                       }}
                                       className="inline-flex items-center gap-1 rounded-md border border-semantic-warn/35 bg-semantic-warn-muted px-2 py-0.5 text-[11px] font-medium text-semantic-warn transition-colors hover:bg-semantic-warn hover:text-white"
-                                      title={item.errorMessage || "Resume where download stopped"}
+                                      title={item.errorMessage || "Click to retry download"}
                                     >
                                       <RotateCcw className="h-3 w-3" strokeWidth={1.8} />
-                                      Paused · Retry
+                                      Failed · Retry
                                     </button>
                                     <span className="font-mono tabular-nums text-ink-3">
                                       {progress}%
